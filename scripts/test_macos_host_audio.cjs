@@ -37,7 +37,7 @@ const host=new HostController({directory,stateDirectory:path.join(base,'Host'),s
     const prepare=hostState.prepare.bind(hostState);
     hostState.prepare=name=>{
       const result=prepare(name);
-      hostState.write('sunshine.conf',configuration(name).replace('min_log_level = 2','min_log_level = 0')+
+      hostState.write('sunshine.conf',configuration(name,{requireEncryption:true}).replace('min_log_level = 2','min_log_level = 0')+
         'bind_address = 127.0.0.1\nmouse = disabled\nkeyboard = disabled\nstream_audio = enabled\n');
       return result;
     };

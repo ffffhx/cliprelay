@@ -56,6 +56,43 @@ class AndroidUploadTests(unittest.TestCase):
             upload(archive, Path("key"), Path("hosts"))
         self.assertEqual(2, popen.call_count)
 
+    def test_continuous_progress_survives_the_previous_fifteen_minute_limit(self):
+        elapsed = 0
+        process = Mock(returncode=0)
+
+        def start(_command, *, stdin, **_options):
+            def advance_transfer():
+                nonlocal elapsed
+                elapsed += 100
+                return None if stdin.read(1) else 0
+            process.poll.side_effect = advance_transfer
+            return process
+
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "release.tar"
+            archive.write_bytes(bytes(12))
+            with patch("upload_android_release.subprocess.Popen", side_effect=start), \
+                 patch("upload_android_release.time.monotonic", side_effect=lambda: elapsed), \
+                 patch("upload_android_release.time.sleep"):
+                upload(archive, Path("key"), Path("hosts"))
+        self.assertGreater(elapsed, 900)
+        process.kill.assert_not_called()
+
+    def test_exhausted_total_budget_prevents_another_attempt(self):
+        process = Mock(returncode=None)
+        process.poll.side_effect = lambda: process.returncode
+        process.kill.side_effect = lambda: setattr(process, "returncode", -9)
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "release.tar"
+            archive.write_bytes(b"archive")
+            with patch("upload_android_release.subprocess.Popen", return_value=process) as popen, \
+                 patch("upload_android_release.time.monotonic", side_effect=[0, 0, 0, 60, 65]), \
+                 patch("upload_android_release.time.sleep"):
+                with self.assertRaises(RuntimeError):
+                    upload(archive, Path("key"), Path("hosts"), timeout=60)
+        popen.assert_called_once()
+        process.kill.assert_called_once()
+
     @patch("upload_android_release.time.sleep")
     @patch("upload_android_release.time.monotonic")
     @patch("upload_android_release.subprocess.Popen")

@@ -259,7 +259,7 @@ npm run setup:electron
 & .\scripts\package_windows.ps1
 ```
 
-`windows/components.json` 固定已验证的 Windows 播放器、桌面网络组件和修改版 Sunshine 构建。下载时核对构建成功状态、源码提交和文件摘要；构建产物过期时需重新构建、核验并更新固定版本，不会自动选取另一个版本。已有本地组件时，可向打包脚本分别传入 `-ViewerArtifact`、`-NetworkArtifact` 和 `-EngineArtifact` 目录。
+`windows/components.json` 固定已验证的 Windows 播放器、桌面网络组件和修改版 Sunshine 构建。固定记录保留各组件的来源提交与构建编号。打包时从指定 Windows Release 提取这三个组件，先校验发行包 SHA-256，再校验引擎文件、播放器和网络清单及其文件摘要。已有本地组件时，可向打包脚本分别传入 `-ViewerArtifact`、`-NetworkArtifact` 和 `-EngineArtifact` 目录。
 
 完整包包含桌面主控、被控服务、网络组件、许可和引擎修改源码。安装器先校验整包，再停止旧应用；缺文件或摘要不一致时不会继续安装。升级保留原配置中的设备身份、配对目标、端口、兼容开关及其他设置。可在解压目录中先运行只读校验：
 

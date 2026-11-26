@@ -43,7 +43,7 @@ let hostState,tone,viewer,tap,stage='prepare';
 const host=new HostController({directory,stateDirectory:path.join(base,'Host'),safeStorage:encryptedStorage(),localName:'Qt audio CI',
   create({stateDirectory,safeStorage,enginePin,companionPin,onUpdate}){
     hostState=new HostState({directory:stateDirectory,safeStorage});const prepare=hostState.prepare.bind(hostState);
-    hostState.prepare=name=>{const result=prepare(name);hostState.write('sunshine.conf',configuration(name)+
+    hostState.prepare=name=>{const result=prepare(name);hostState.write('sunshine.conf',configuration(name,{requireEncryption:true})+
       'bind_address = 127.0.0.1\nmouse = disabled\nkeyboard = disabled\nstream_audio = enabled\n');return result;};
     const launch=(file,args,settings)=>{const child=spawn(file,args,settings);nativeChildren.push(child);return child;};
     const engine=new HostEngine({directory:path.join(directory,'host-engine'),pin:enginePin,state:hostState,launch});

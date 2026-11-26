@@ -56,7 +56,7 @@ def verify_package(path, info):
         raise ValueError("APK SHA-256 does not match update.json")
 
 
-def upload(archive, key, known_hosts, attempts=2, timeout=900, idle_timeout=120):
+def upload(archive, key, known_hosts, attempts=2, timeout=4 * 60 * 60, idle_timeout=120):
     command = [
         "ssh", "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
@@ -64,7 +64,12 @@ def upload(archive, key, known_hosts, attempts=2, timeout=900, idle_timeout=120)
         "-o", "ServerAliveCountMax=3", "cliprelay-updates@124.221.36.36", "publish",
     ]
     total = archive.stat().st_size
+    # Slow cross-region links can take several hours for a 115 MiB APK.
+    # Share one wall-clock budget across retries while detecting stalls separately.
+    deadline = time.monotonic() + timeout
     for attempt in range(1, attempts + 1):
+        if time.monotonic() >= deadline:
+            break
         print(f"Upload attempt {attempt}/{attempts}: {total / 1048576:.1f} MiB", flush=True)
         # A regular file avoids a blocked tar/SSH pipe and exposes transfer progress.
         with archive.open("rb", buffering=0) as source, tempfile.TemporaryFile() as log:
@@ -79,7 +84,7 @@ def upload(archive, key, known_hosts, attempts=2, timeout=900, idle_timeout=120)
                         last_progress, previous = now, position
                     print(f"Sent {position / 1048576:.1f}/{total / 1048576:.1f} MiB "
                           f"({int(now - started)}s)", flush=True)
-                    if now - started > timeout or now - last_progress > idle_timeout:
+                    if now >= deadline or now - last_progress > idle_timeout:
                         print("Upload timed out; terminating this SSH attempt", flush=True)
                         process.kill()
                         break

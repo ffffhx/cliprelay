@@ -19,7 +19,8 @@ jobs:
   sync:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Includes the shared four-hour SSH budget, setup and download verification.
+    timeout-minutes: 260
     steps:
       - uses: actions/checkout@v7
         with:

@@ -16,6 +16,10 @@ test('host configuration contains only owned relative files and cannot inject ad
   for(const key of ['file_apps','file_state','credentials_file','pkey','cert','log_path'])assert.match(value,new RegExp('\\n'+key+' = [a-z.]+\\n'));
   assert.match(value,/lan_encryption_mode = 0/);assert.match(value,/wan_encryption_mode = 0/);assert.throws(()=>configuration({}));
 });
+test('encrypted stream acceptance requires LAN and WAN encryption in the generated host config',()=>{
+  const value=configuration('Fixture Mac',{requireEncryption:true});
+  assert.deepEqual(value.split('\n').filter(line=>line.includes('_encryption_mode')),['lan_encryption_mode = 2','wan_encryption_mode = 2']);
+});
 test('admin credential hashing uses the existing Sunshine reversed uppercase digest format',()=>{
   const secret='secret-password',salt='0123456789abcdef',value=credentials(secret,salt);
   assert.equal(value.username,'cliprelay');assert.equal(value.salt,salt);assert.equal(value.password.length,64);assert.match(value.password,/^[A-F0-9]{64}$/);

@@ -83,7 +83,7 @@ const host=new HostController({directory,stateDirectory:path.join(base,'Host'),s
     const prepare=hostState.prepare.bind(hostState);
     hostState.prepare=name=>{
       const result=prepare(name);
-      hostState.write('sunshine.conf',configuration(name)+'bind_address = 127.0.0.1\nmouse = disabled\nkeyboard = disabled\nstream_audio = disabled\n'+
+      hostState.write('sunshine.conf',configuration(name,{requireEncryption:true})+'bind_address = 127.0.0.1\nmouse = disabled\nkeyboard = disabled\nstream_audio = disabled\n'+
         (process.env.CLIPRELAY_MAC_STREAM_H264==='1'?'hevc_mode = 1\nav1_mode = 1\n':''));
       return result;
     };

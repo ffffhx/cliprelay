@@ -73,7 +73,8 @@ jobs:
 
   build:
     needs: prepare
-    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-26' }}
+    # Full arm64 stream acceptance requires a logged-in runner with a presenting Metal display.
+    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || vars.CLIPRELAY_MACOS_ARM64_RUNNER || 'macos-26' }}
     env:
       VIEWER_RUN_ID: ${{ needs.prepare.outputs.viewer }}
       NETWORK_RUN_ID: ${{ needs.prepare.outputs.network }}
@@ -88,6 +89,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Check arm64 display for full stream acceptance
+        if: matrix.arch == 'arm64' && needs.prepare.outputs.host != '' && needs.prepare.outputs.companion != '' && needs.prepare.outputs.viewer != '' && !inputs.defer_stream_acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun swiftc -parse-as-library scripts/test_macos_metal_present.swift -o "$RUNNER_TEMP/cliprelay-metal-control"
+          if ! "$RUNNER_TEMP/cliprelay-metal-control"; then
+            echo "::error::Full stream acceptance requires a runner with a visible Metal display that presents frames. For arm64, configure CLIPRELAY_MACOS_ARM64_RUNNER with a capable runner label."
+            exit 1
+          fi
       - name: Validate release inputs
         if: inputs.publish_release
         env:

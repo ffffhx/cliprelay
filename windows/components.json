@@ -1,5 +1,10 @@
 {
   "repository": "ffffhx/cliprelay",
+  "release": {
+    "tag": "windows-v0.4.1",
+    "asset": "ClipRelay-Windows-0.4.1.zip",
+    "sha256": "666a272387bf773156c167c5d1e4d9d79925ab40262e95abc3258bfe62828b3a"
+  },
   "engine": {
     "run": 39142446572,
     "commit": "8b1f3607d9b581b42cc4ffc8893389424283ebba",
