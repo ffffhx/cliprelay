@@ -80,21 +80,46 @@ function showHostWindow(kind){
   if(existing){existing.window.show();existing.window.focus();return;}
   return openWindow(kind,{},kind==='host'?{width:620,height:640,vibrancy:'popover'}:{width:520,height:440,vibrancy:'popover'});
 }
+function showDesktopWindow(kind,openPairForm=false){
+  const existing=[...windows.values()].find(entry=>entry.kind===kind);
+  if(existing){
+    if(existing.window.isMinimized())existing.window.restore();
+    existing.window.show();
+    existing.window.focus();
+    if(openPairForm){
+      existing.data.openPairForm=true;
+      existing.window.webContents.send('mac:add-device');
+    }
+    return;
+  }
+  openWindow(kind,{openPairForm},{width:kind==='center'?1160:920,height:754,minWidth:540,minHeight:500,frame:kind!=='center',resizable:true,transparent:false,backgroundColor:'#ffffff'});
+}
+let trayMenu;
 function menu(){
   const selected=paired?.store.selected(),status=({connected:'已连接',connecting:'连接中',paused:'已暂停',offline:'等待重连'})[paired?.status] || '需重新配对';
   const hostState=host?.snapshot(),pending=(hostState?.requests || []).filter(request=>request.state==='waiting' && request.expires>Date.now()/1000).length;
   const hosting=({running:'已启动',starting:'正在启动',stopping:'正在停止',failed:'需检查权限或连接',closed:'正在退出'})[hostState?.phase] || '已停止';
   tray.setTitle(pending?`ClipRelay · ${pending} 个待确认`:'ClipRelay');
-  tray.setContextMenu(Menu.buildFromTemplate([
+  trayMenu=Menu.buildFromTemplate([
     {label:selected?`${selected.name} · ${status}`:'ClipRelay · 后台运行中',enabled:false},
-    {label:'远程控制…',click:()=>{const existing=[...windows.values()].find(entry=>entry.kind==='paired');if(existing){existing.window.show();existing.window.focus();}else openWindow('paired',{}, {width:920,height:754,minWidth:540,minHeight:500,frame:true,resizable:true,transparent:false,backgroundColor:'#ffffff'});}},
+    {label:'远程控制…',click:()=>showDesktopWindow('paired')},
     {label:`本机远程访问：${hosting}${pending?` · ${pending} 个待确认`:''}`,enabled:false},
     {type:'separator'},
     {label:`快捷键：${config.hotkey || 'Control+Alt+G'}`,enabled:false},
     {label:'选择发送目标…',click:scan},
     {label:developmentInfo?'开发版说明…':'检查更新…',click:()=>appUpdates?.open()},
     {type:'separator'},{label:'退出 ClipRelay',role:'quit'}
-  ]));
+  ]);
+}
+function createTray(){
+  tray=new Tray(nativeImage.createEmpty());
+  menu();
+  const showMenu=()=>tray.popUpContextMenu(trayMenu);
+  tray.on('click',event=>{
+    if(event.ctrlKey)showMenu();
+    else showDesktopWindow('center');
+  });
+  tray.on('right-click',showMenu);
 }
 async function startReceiver(){
   if(config.legacyEnabled!==true || receiver?.listening)return;
@@ -170,14 +195,45 @@ async function start(){
   clipboardSync=new ClipboardSync({store,viewer,paired,nativeImage,powerMonitor});
   await startReceiver();
   bonjour=new Bonjour({},error=>alert('ClipRelay 局域网声明失败：'+error.message));
-  tray=new Tray(nativeImage.createEmpty());tray.setTitle('ClipRelay');menu();publish();
+  createTray();publish();
   paired.start();
   network.reconcile();
   ipcMain.handle('mac:request',async(event,action,data)=>{
     const entry=windows.get(event.sender.id);
     if(!entry || event.senderFrame!==event.sender.mainFrame || !event.senderFrame.url.startsWith(pageURL+'?'))throw new Error('Unknown renderer');
     if(Buffer.byteLength(JSON.stringify(data ?? {}))>32768)throw new Error('Invalid request');
-    if(action==='initial')return entry.kind==='paired'?pairedSnapshot():entry.kind==='host-permissions'?hostPermissions.snapshot():entry.kind==='host'?host.snapshot():entry.data;
+    if(entry.kind==='center'){
+      if(event.senderFrame.url!==pageURL+'?kind=center')throw new Error('Unknown renderer');
+      if(action==='initial'){
+        const state=paired.snapshot();
+        return {deviceName:config.deviceName,hotkey:config.hotkey || 'Control+Alt+G',hosts:state.hosts,
+          status:state.status,legacySelected:state.legacySelected,legacyPeer:config.legacyEnabled?config.peer:null,
+          legacyEnabled:config.legacyEnabled,development:!!developmentInfo};
+      }
+      if(action==='open-pairing')return showDesktopWindow('paired',true);
+      if(action==='open-remote')return showDesktopWindow('paired');
+      if(action==='open-host')return void showHostWindow('host');
+      if(action==='open-permissions')return void showHostWindow('host-permissions');
+      if(action==='open-updates')return appUpdates.open();
+      if(action==='scan' && config.legacyEnabled)return scan();
+      if(action==='select-target'){
+        const id=data?.id;
+        if(id===null)paired.select(null);
+        else if(id==='legacy' && config.legacyEnabled && config.peer)paired.selectLegacy();
+        else{
+          const peer=paired.store.hosts().find(host=>host.id===id);
+          if(!peer)throw new Error('设备列表已更改，请重新选择');
+          if(!peer.enabled)paired.enable(id,true);
+          paired.select(id);
+        }
+        return;
+      }
+      if(action==='minimize')return entry.window.minimize();
+      if(action==='maximize')return entry.window.isMaximized()?entry.window.unmaximize():entry.window.maximize();
+      if(action==='cancel')return entry.window.close();
+      throw new Error('Unknown action');
+    }
+    if(action==='initial')return entry.kind==='paired'?{...pairedSnapshot(),openPairForm:entry.data.openPairForm===true}:entry.kind==='host-permissions'?hostPermissions.snapshot():entry.kind==='host'?host.snapshot():entry.data;
     if(action==='cancel'){entry.window.close();return;}
     if(['clipboard-set-enabled','clipboard-resume','clipboard-receive'].includes(action) &&
       (entry.kind!=='paired' || event.sender!==entry.window.webContents || event.senderFrame.url!==pageURL+'?kind=paired'))throw new Error('Unknown renderer');

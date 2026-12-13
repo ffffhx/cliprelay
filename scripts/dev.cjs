@@ -45,7 +45,7 @@ if (process.platform === 'win32') {
   checked(process.execPath, [path.join(root, 'windows/electron/build-macos.cjs'), process.arch, '--development']);
   const bundle = path.join(root, '.tools/artifacts/acceptance/desktop-development-mac', `ClipRelay-darwin-${process.arch}`, 'ClipRelay.app');
   if (!fs.existsSync(bundle)) throw new Error('Development application was not built');
-  checked('/usr/bin/open', ['-a', bundle, '--args', '--development']);
+  checked('/usr/bin/open', ['-g', '-a', bundle, '--args', '--development']);
 } else throw new Error('ClipRelay desktop development supports Windows and macOS');
 const deadline = Date.now() + 90000;
 while (Date.now() < deadline) {

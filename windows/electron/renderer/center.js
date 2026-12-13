@@ -1,6 +1,6 @@
 import {icon,esc} from './icons.js';
 
-const button=(label,action,kind='',glyph='',extra='')=>`<button class="btn ${kind}" data-action="${action}" ${extra}>${glyph?icon(glyph):''}${label}</button>`;
+import {button,heading,centerShell,clipboardHome,emptyDevices} from './center-layout.js';
 const toggle=(label,key,value)=>`<button class="switch" role="switch" aria-label="${label}" aria-checked="${!!value}" data-setting="${key}"></button>`;
 const platforms={windows:'Windows',macos:'macOS',mac:'macOS',darwin:'macOS',linux:'Linux',android:'Android',ios:'iOS'};
 const platform=peer=>platforms[String(peer.platform).toLowerCase()] || '设备';
@@ -23,7 +23,7 @@ export async function mount(root,api,view='control-center'){
   const media=matchMedia('(prefers-color-scheme: dark)');
   const applyTheme=()=>document.body.classList.toggle('dark',theme==='dark'||theme==='system'&&media.matches);
   media.addEventListener('change',applyTheme);applyTheme();
-  root.innerHTML=`<section class="app" aria-label="ClipRelay"><aside class="sidebar"><div class="brand"><img src="./logo.png" alt=""><span>ClipRelay</span></div><nav aria-label="应用导航">${[['devices','clipboard','剪切板'],['remote','remote','远程控制']].map(([id,g,label])=>`<button class="nav-item" data-page="${id}">${icon(g)}<span>${label}</span></button>`).join('')}</nav><div class="sidebar-bottom"><button class="nav-item" data-page="settings">${icon('settings')}<span>设置</span></button><div class="local-device">${icon('monitor')}<div><div class="name" id="local-name">这台电脑</div><div class="muted" id="local-state">正在连接后台…</div></div></div></div></aside><div class="workspace"><div class="window-bar"><span class="small" id="window-label">剪切板</span><div class="window-actions">${[['minus','minimize','最小化'],['square','maximize','最大化或还原'],['close','close','关闭窗口']].map(([g,a,l])=>`<button data-action="${a}" aria-label="${l}">${icon(g)}</button>`).join('')}</div></div><div class="content" id="page"><div class="empty-state">正在加载设备…</div></div></div></section><dialog class="modal" id="dialog"></dialog><div class="toast" role="status" aria-live="polite"></div>`;
+  root.innerHTML=centerShell();
   const content=root.querySelector('#page'),dialog=root.querySelector('#dialog');
   const peers=()=>snapshot?.config.peers||[];
   const targets=()=>peers().filter(p=>p.enabled);
@@ -63,7 +63,6 @@ export async function mount(root,api,view='control-center'){
     const nextRemoteRoster=signature(computers().map(remoteTarget));
     if(nextRemoteRoster!==remoteRoster){if(!remoteScanCommit){remoteGeneration++;remoteProbe=null;}remoteRoster=nextRemoteRoster;}
   }
-  const heading=(title,subtitle,action='')=>`<header class="page-head"><div><h1>${title}</h1><p>${subtitle}</p></div>${action}</header>`;
   function peerResult(peer){return probe?.phase==='done'?probe.results.find(r=>r.id===peer.id):null;}
   function peerState(peer){const result=peerResult(peer);return result?result.ok?'可发送':'接收未响应':probe?.error?'检测未完成':probe&&probe.ids.includes(peer.id)?probe.phase==='discover'?'更新地址中':'检测中':'待检测';}
   function peerMeta(peer){const result=peerResult(peer);return `<div class="device-meta"><span>${platform(peer)}</span><span class="${result?result.ok?'passed':'failed':'muted'}">${result?.ok?'<span class="status-dot"></span>':''}${peerState(peer)}</span></div>`;}
@@ -78,11 +77,17 @@ export async function mount(root,api,view='control-center'){
     return `<section class="probe-summary" aria-label="全链路检测结果"><div role="status" aria-live="polite">${icon(busy?'clock':passed===probe.ids.length?'checkCircle':'help')}<span><strong>${title}</strong><span class="probe-description">${esc(probe.detail||'检测不会修改对方剪贴板')}</span></span></div>${busy?'':`<div class="probe-actions">${button('查看详情','probe-detail','text')}${button('重新检测','probe','soft')}</div>`}</section>`;
   }
   function deviceList(){
-    if(!peers().length)return `<div class="empty-state">${icon('devices')}<h2>添加你的第一台设备</h2><p>打开另一台设备上的 ClipRelay，即可在附近找到它。</p>${button('添加设备','add','primary','plus')}</div>`;
+    if(!peers().length)return emptyDevices();
     return `<div class="clipboard-device-list">${peers().map(peerRow).join('')}</div>`;
   }
   function shortcutRows(){return `<div class="shortcut-row"><span>${icon('text')}发送文本</span><span class="key-combo"><kbd>Ctrl</kbd> + <kbd>C</kbd></span></div><div class="shortcut-row"><span>${icon('screenshot')}发送截图${snapshot.runtime.ScreenshotHotkeyAvailable===false?'<span class="failed">快捷键冲突</span>':''}</span><span class="key-combo"><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F12</kbd></span></div>`;}
-  function devices(){return heading('剪切板','选择接收设备，按快捷键发送文本或截图。',button('添加设备','add','','plus'))+`<div class="section-heading"><h2>设备 <span>${peers().length}</span></h2><div class="device-toolbar"><span class="small muted">${probe?.phase==='done'?probe.results.filter(r=>r.ok).length+' 台可发送剪切板':''}</span>${button(probe&&probe.phase!=='done'?'检测中…':'检测全链路连接','probe','','wifi',probe&&probe.phase!=='done'?'disabled':'')}</div></div>${probeSummary()}${deviceList()}<section class="shortcut-section"><div class="section-heading"><h2>快捷键</h2><button class="inline-action" data-action="targets">发送目标 · ${targets().length} 台设备${icon('down')}</button></div>${shortcutRows()}<div class="last-status" role="status">${icon(['error','partial'].includes(snapshot.runtime.State)?'help':'checkCircle')}<span>${esc(time(snapshot.runtime.At))} ${esc(snapshot.runtime.Detail||'等待下一次发送')}</span></div></section>`;}
+  function devices(){
+    return clipboardHome({
+      subtitle:'选择接收设备，按快捷键发送文本或截图。',count:peers().length,targetCount:targets().length,
+      toolbar:`<span class="small muted">${probe?.phase==='done'?probe.results.filter(r=>r.ok).length+' 台可发送剪切板':''}</span>${button(probe&&probe.phase!=='done'?'检测中…':'检测全链路连接','probe','','wifi',probe&&probe.phase!=='done'?'disabled':'')}`,summary:probeSummary(),list:deviceList(),shortcuts:shortcutRows(),
+      status:`${icon(['error','partial'].includes(snapshot.runtime.State)?'help':'checkCircle')}<span>${esc(time(snapshot.runtime.At))} ${esc(snapshot.runtime.Detail||'等待下一次发送')}</span>`
+    });
+  }
   const remoteActive=()=>['connecting','starting','running','recovering','closing'].includes(remoteSession.phase);
   function streamStats(phase){
     if(phase!=='running')return '';

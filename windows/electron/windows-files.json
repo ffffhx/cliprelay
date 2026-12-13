@@ -24,6 +24,7 @@
   "renderer/app.js",
   "renderer/legacy-app.js",
   "renderer/center.js",
+  "renderer/center-layout.js",
   "renderer/center.css",
   "renderer/center-base.css",
   "renderer/icons.js",

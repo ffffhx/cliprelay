@@ -2,11 +2,12 @@
 const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
 const {EventEmitter}=require('node:events');const {pathToFileURL}=require('node:url');
 async function fixture({autoStart=false}={}){
-  let ready,menuItems,hotkey,legacySends=0,encryptedSends=0,controller,network,quits=0;const handlers=new Map(),windows=[],appEvents=new Map();
+  let ready,tray,hotkey,legacySends=0,encryptedSends=0,controller,network,quits=0;const handlers=new Map(),windows=[],appEvents=new Map();
   class Window extends EventEmitter{
     constructor(){super();this.webContents=new EventEmitter();this.webContents.id=windows.length+1;this.webContents.mainFrame={};this.webContents.setWindowOpenHandler=()=>{};windows.push(this);}
     loadFile(file,options){this.webContents.mainFrame.url=pathToFileURL(file).href+'?'+new URLSearchParams(options.query);}
-    show(){}focus(){}showInactive(){}isDestroyed(){return false;}close(){this.emit('closed');}
+    isMinimized(){return !!this.minimized;}restore(){this.minimized=false;}
+    show(){}focus(){this.focused=true;}showInactive(){}isDestroyed(){return false;}close(){this.emit('closed');}
   }
   const app={setName(){},setPath(){},getPath:()=>'/fixture',requestSingleInstanceLock:()=>true,on:(name,fn)=>appEvents.set(name,fn),quit(){quits++;},isReady:()=>true,dock:{hide(){}},whenReady:()=>({then:fn=>{ready=fn();return {catch:cb=>{ready=ready.catch(cb);}};}})};
   class Store{constructor(){this.data={legacySelected:false};}selected(){return {id:'paired',name:'PC',enabled:true};}hosts(){return [this.selected()];}}
@@ -16,7 +17,12 @@ async function fixture({autoStart=false}={}){
   Controller.prototype.withClipboard=operation=>Promise.resolve().then(operation);
   const notifications=[],accessibility=[],savedConfigs=[];let trayTitle;
   class Notification extends EventEmitter{static isSupported(){return true;}constructor(options){super();this.options=options;}show(){notifications.push(this);}close(){this.emit('close');}}
-  const electron={app,Tray:class{setTitle(value){trayTitle=value;}setContextMenu(items){menuItems=items;}},Menu:{buildFromTemplate:items=>items},nativeImage:{createEmpty:()=>({})},globalShortcut:{register:(_,fn)=>{hotkey=fn;}},clipboard:{},Notification,BrowserWindow:Window,ipcMain:{handle:(name,fn)=>handlers.set(name,fn)},screen:{getPrimaryDisplay:()=>({workArea:{x:0,y:0,width:1200,height:800}})},systemPreferences:{isTrustedAccessibilityClient(value){accessibility.push(value);}},safeStorage:{},dialog:{showErrorBox:(_,message)=>assert.fail(message)}};
+  class Tray extends EventEmitter{
+    constructor(){super();tray=this;this.menus=[];}
+    setTitle(value){trayTitle=value;}
+    popUpContextMenu(menu){this.menus.push(menu);}
+  }
+  const electron={app,Tray,Menu:{buildFromTemplate:items=>items},nativeImage:{createEmpty:()=>({})},globalShortcut:{register:(_,fn)=>{hotkey=fn;}},clipboard:{},Notification,BrowserWindow:Window,ipcMain:{handle:(name,fn)=>handlers.set(name,fn)},screen:{getPrimaryDisplay:()=>({workArea:{x:0,y:0,width:1200,height:800}})},systemPreferences:{isTrustedAccessibilityClient(value){accessibility.push(value);}},safeStorage:{},dialog:{showErrorBox:(_,message)=>assert.fail(message)}};
   const receiver=new EventEmitter();receiver.listen=(_,cb)=>cb();receiver.listening=true;
   const filename=path.resolve(__dirname,'../electron/mac/main.cjs');
   const imports={'./stream-viewer.cjs':{StreamViewer:class{snapshot(){return {available:false,phase:'idle'};}reconcile(){}stop(){}async open(){throw new Error('VIEWER_UNAVAILABLE');}}},electron,'bonjour-service':{Bonjour},'./config.cjs':{loadConfig:()=>({peer:'legacy.local',peerPort:47632,legacyEnabled:true,deviceName:'Mac',discoveryEnabled:false,hostAutoStart:autoStart}),saveConfig:(_directory,value)=>savedConfigs.push(value)},'./relay.cjs':{sendSelection:async()=>{legacySends++;},createReceiver:()=>receiver,discoveredPeer(){}},'./paired-store.cjs':{PairedStore:Store},'./paired-controller.cjs':{PairedController:Controller,message:()=> 'fixture connection failed'},'node:child_process':{execFile(){},execFileSync:()=> 'Mac'},'./host-notices.cjs':require('../electron/mac/host-notices.cjs')};
@@ -38,8 +44,34 @@ async function fixture({autoStart=false}={}){
   const hostActions=[];let hostOwner;imports['./host-permission-controller.cjs']={HostPermissionController:class{constructor(){hostOwner=this;this.releases=0;this.closes=0;this.stop=Promise.resolve();}snapshot(){return {available:true,screenRecording:null,inputControl:null};}async action(action,data){hostActions.push({action,data});return this.snapshot();}releaseWindow(){this.releases++;return this.stop;}close(){this.closes++;return this.stop;}},message:()=> 'Permission operation failed'};
   const hostingActions=[];let hostingOwner;imports['./host-controller.cjs']={HostController:class{constructor(options){hostingOwner=this;this.options=options;this.releases=0;this.closes=0;this.launches=0;this.state={available:true,phase:'idle',requests:[],nativeWorkers:false};}snapshot(){return this.state;}emit(value){this.state={...this.state,...value};this.options.onUpdate(this.state);}async launch(){this.launches++;}async action(action,data){hostingActions.push({action,data});return this.snapshot();}releaseWindow(){this.releases++;}async close(){this.closes++;}},message:()=> 'Hosting operation failed'};
   const diagnostics=vm.runInNewContext(fs.readFileSync(filename,'utf8')+'\n;({host:()=>showHostWindow("host"),permissions:()=>showHostWindow("host-permissions")})',{__dirname:path.dirname(filename),require:name=>imports[name] || require(name),setTimeout:()=>0,setImmediate,Buffer,URLSearchParams},{filename});await ready;
-  return {request:handlers.get('mac:request'),open:()=>{menuItems.find(item=>item.label==='远程控制…').click();return windows.at(-1);},openPermissions:()=>{diagnostics.permissions();return windows.at(-1);},openHost:()=>{diagnostics.host();return windows.at(-1);},event:window=>({sender:window.webContents,senderFrame:window.webContents.mainFrame}),hotkey,get legacySends(){return legacySends;},get encryptedSends(){return encryptedSends;},get quits(){return quits;},get trayTitle(){return trayTitle;},clipboardActions,get clipboardCancels(){return clipboardCancels;},get clipboardAuthorized(){return clipboardAuthorized;},controller,windows,fileActions,bitrateActions,displayActions,inputActions,privacyActions,audioActions,lockActions,wakeActions,hostActions,hostOwner,hostingActions,hostingOwner,appEvents,notifications,accessibility,savedConfigs};
+  return {tray,request:handlers.get('mac:request'),open:()=>{tray.emit('right-click',{});tray.menus.at(-1).find(item=>item.label==='远程控制…').click();return windows.at(-1);},openPermissions:()=>{diagnostics.permissions();return windows.at(-1);},openHost:()=>{diagnostics.host();return windows.at(-1);},event:window=>({sender:window.webContents,senderFrame:window.webContents.mainFrame}),hotkey,get legacySends(){return legacySends;},get encryptedSends(){return encryptedSends;},get quits(){return quits;},get trayTitle(){return trayTitle;},clipboardActions,get clipboardCancels(){return clipboardCancels;},get clipboardAuthorized(){return clipboardAuthorized;},controller,windows,fileActions,bitrateActions,displayActions,inputActions,privacyActions,audioActions,lockActions,wakeActions,hostActions,hostOwner,hostingActions,hostingOwner,appEvents,notifications,accessibility,savedConfigs};
 }
+test('menu bar opens one clipboard home and secondary click still offers the remote window',async()=>{
+  const f=await fixture();
+  f.tray.emit('click',{});
+  const center=f.windows.at(-1),event=f.event(center);
+  assert.match(center.webContents.mainFrame.url,/kind=center$/);
+  const state=await f.request(event,'initial');
+  assert.equal(state.hosts[0].name,'PC');
+  await assert.rejects(f.request(event,'viewer-open'),/Unknown action/);
+  await assert.rejects(f.request({...event,senderFrame:{}},'initial'),/Unknown renderer/);
+  const count=f.windows.length;
+  center.minimized=true;
+  f.tray.emit('click',{});
+  assert.equal(center.minimized,false);
+  assert.equal(center.focused,true);
+  assert.equal(f.tray.menus.length,0);
+  f.tray.emit('right-click',{});
+  f.tray.emit('click',{ctrlKey:true});
+  assert.equal(f.tray.menus.length,2);
+  assert.equal(f.windows.length,count);
+  await f.request(event,'open-pairing');
+  const paired=f.windows.at(-1);
+  assert.match(paired.webContents.mainFrame.url,/kind=paired$/);
+  assert.equal((await f.request(f.event(paired),'initial')).openPairForm,true);
+  assert.equal(f.open(),paired);
+  assert.equal(f.windows.length,count+1);
+});
 test('Mac pairing IPC is restricted to its owned top-level window and never returns key material',async()=>{
   const f=await fixture(),window=f.open(),event=f.event(window);
   const snapshot=await f.request(event,'paired-status');assert.equal(snapshot.hosts[0].name,'PC');assert.ok(!JSON.stringify(snapshot).includes('CERTIFICATE'));

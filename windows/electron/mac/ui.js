@@ -2,6 +2,13 @@
 (async()=>{
   const api=window.cliprelayMac;const root=document.getElementById('app');const kind=new URLSearchParams(location.search).get('kind');const data=await api.request('initial');
   const cancel=()=>api.request('cancel');
+  if(kind==='center'){
+    document.title='ClipRelay 控制中心';
+    document.querySelector('link[rel=stylesheet]').href='../renderer/center.css';
+    const {mount}=await import('./center-ui.js');
+    mount(root,api,data);
+    return;
+  }
   if(kind==='alert'){root.className='alert';root.textContent=data.message;return;}
   document.addEventListener('keydown',event=>{if(event.key==='Escape')cancel();});
   if(kind==='host-permissions'){

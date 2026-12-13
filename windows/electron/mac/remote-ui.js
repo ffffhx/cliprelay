@@ -32,10 +32,15 @@ export async function mount(root,api,close,initial){
     state=await api.request('paired-select',{id:host.id});
     if(open)state=await api.request('viewer-open',preset());
   }
+  let pairOnly=initial.openPairForm===true;
+  function openPairForm(){
+    node('#connect').open=true;
+    node('[name=address]').focus();
+  }
   async function connect(target){
     const existing=state.hosts.find(h=>h.address===target.address&&h.port===Number(target.port));
-    if(existing){await choose(existing);return;}
-    state=await api.request('pair-start',target);autoOpen=true;
+    if(existing){await choose(existing,!pairOnly);return;}
+    state=await api.request('pair-start',target);autoOpen=!pairOnly;
   }
   function render(){
     const host=current(),phase=state.viewer?.phase||'idle';
@@ -54,7 +59,7 @@ export async function mount(root,api,close,initial){
     node('#network').hidden=state.network?.available===false;
     node('#network-list').innerHTML=(state.network?.computers||[]).map(h=>`<div class="host-row"><div><strong>${esc(h.name)}</strong><small>${esc(h.phase==='ready'?'连接可用':'等待连接')}</small></div>${h.paired?'':`<button data-action="network-connect" data-id="${esc(h.id)}">连接</button>`}</div>`).join('');
   }
-  const actions={add:()=>{node('#connect').open=true;node('[name=address]').focus();},close,
+  const actions={add:()=>{pairOnly=false;openPairForm();},close,
     open:()=>request('viewer-open',preset()),stop:()=>request('viewer-stop'),terminal:()=>request('terminal-open'),
     choose:el=>choose(state.hosts.find(h=>h.id===el.dataset.id)),remove:el=>request('paired-remove',{id:el.dataset.id}),
     'network-connect':async el=>{state=await api.request('network-pair',{id:el.dataset.id});autoOpen=true;},
@@ -62,7 +67,7 @@ export async function mount(root,api,close,initial){
   };
   root.addEventListener('click',event=>{const el=event.target.closest('[data-action]');if(el&&!el.disabled&&actions[el.dataset.action])void run(()=>actions[el.dataset.action](el));});
   node('#connect form').onsubmit=event=>{event.preventDefault();const form=new FormData(event.target);void run(()=>connect({address:form.get('address').trim(),port:Number(form.get('port')),label:form.get('label').trim()}));};
-  node('#network form').onsubmit=event=>{event.preventDefault();void run(async()=>{state=await api.request('network-claim',{code:new FormData(event.target).get('code')});autoOpen=true;});};
+  node('#network form').onsubmit=event=>{event.preventDefault();void run(async()=>{state=await api.request('network-claim',{code:new FormData(event.target).get('code')});autoOpen=!pairOnly;});};
   async function applyLaunch(){const target=state.launchTarget;if(!target||target.nonce===launchNonce||busy)return;launchNonce=target.nonce;await run(()=>connect(target));}
   const timer=setInterval(async()=>{
     if(closed||polling||busy)return;polling=true;
@@ -73,5 +78,7 @@ export async function mount(root,api,close,initial){
       }
     }catch(e){feedback=e.message;render();}finally{polling=false;}
   },750);
-  window.addEventListener('beforeunload',()=>{closed=true;clearInterval(timer);},{once:true});render();await applyLaunch();
+  const unsubscribe=api.onAddDevice?.(()=>{pairOnly=true;openPairForm();});
+  window.addEventListener('beforeunload',()=>{closed=true;clearInterval(timer);unsubscribe?.();},{once:true});
+  render();if(pairOnly)openPairForm();await applyLaunch();
 }
