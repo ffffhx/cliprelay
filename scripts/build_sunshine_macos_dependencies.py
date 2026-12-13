@@ -11,6 +11,27 @@ import tarfile
 import urllib.request
 
 
+def patch_boost_locale_cmake(source):
+    cmake_file = source / 'libs/locale/CMakeLists.txt'
+    text = cmake_file.read_text(encoding='utf-8')
+    old = (
+        'list(FILTER sources_inc EXCLUDE REGEX "^src/")\n'
+        'source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" PREFIX "sources" FILES ${sources_src})\n'
+        'source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/include/boost/locale" PREFIX "headers" FILES ${sources_inc})'
+    )
+    new = (
+        'list(FILTER sources_inc EXCLUDE REGEX "^src/")\n'
+        'list(FILTER sources_inc EXCLUDE REGEX "(^|/)include/boost/locale\\\\.hpp$")\n'
+        'source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" PREFIX "sources" FILES ${sources_src})\n'
+        'source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/include/boost/locale" PREFIX "headers" FILES ${sources_inc})'
+    )
+    if new in text:
+        return
+    if old not in text:
+        raise RuntimeError('Unexpected Boost.Locale CMakeLists.txt source_group block')
+    cmake_file.write_text(text.replace(old, new, 1), encoding='utf-8')
+
+
 def build(directory):
     if platform.system() != 'Darwin' or platform.machine() not in ('arm64', 'x86_64'):
         raise RuntimeError('Native macOS runner required')
@@ -82,6 +103,7 @@ def build(directory):
             run('make','-j3',cwd=output)
             run('make','install',cwd=output)
         elif name == 'boost':
+            patch_boost_locale_cmake(source)
             cmake(source,name,'-DBUILD_TESTING=OFF','-DBOOST_ENABLE_CMAKE=ON',
                   '-DCMAKE_CXX_STANDARD=23','-DCMAKE_CXX_STANDARD_REQUIRED=ON',
                   '-DBOOST_INCLUDE_LIBRARIES=filesystem;log;program_options;system;locale;asio;crc;format;process;property_tree',

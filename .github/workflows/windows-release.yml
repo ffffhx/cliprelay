@@ -85,8 +85,9 @@ jobs:
   sync:
     needs: build
     runs-on: ubuntu-latest
-    # Includes the shared four-hour SSH budget, setup and download verification.
-    timeout-minutes: 260
+    # 231+ MiB cross-region SSH transfers can approach 5.5 hours at ~12 KiB/s;
+    # allocate the full GitHub Actions job ceiling with room for verification.
+    timeout-minutes: 360
     permissions:
       contents: read
     steps:
@@ -125,20 +126,29 @@ jobs:
           [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
           (cd dist && printf '%s  %s\n' "$digest" "$package" | sha256sum -c -)
           tar -C dist -cf "$archive" windows-update.json "$package"
-          python3 - "$archive" "$key" "$hosts" <<'PY'
+          python3 - "$archive" "$key" "$hosts" dist/windows-update.json <<'PY'
+          import json
           from pathlib import Path
           import sys
           sys.path.insert(0, "deploy")
-          from upload_android_release import upload
-          upload(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
+          from upload_android_release import BASE_URL, fetch_manifest, publication_needed, upload
+
+          info = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8-sig"))
+          current = fetch_manifest(BASE_URL + "/windows/update.json")
+          if not publication_needed(info, current):
+              print("Cloud is already at this Windows release or newer; skipping SSH upload", flush=True)
+          else:
+              upload(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), timeout=340 * 60)
           PY
           curl --fail --silent --show-error --connect-timeout 30 --retry 3 \
             "https://124-221-36-36.anyip.dev:8443/cliprelay/windows/update.json?verify=$GITHUB_RUN_ID" \
             -o "$RUNNER_TEMP/windows-update.json"
           jq -e --arg version "$version" --arg digest "$digest" \
             --argjson code "$(jq -r .versionCode dist/windows-update.json)" \
-            '.versionName == $version and .versionCode == $code and .sha256 == $digest' \
+            '.versionCode > $code or (.versionName == $version and .versionCode == $code and .sha256 == $digest)' \
             "$RUNNER_TEMP/windows-update.json"
-          curl --fail --silent --show-error --connect-timeout 30 --retry 3 \
-            "https://124-221-36-36.anyip.dev:8443/cliprelay/windows/$package" -o "$RUNNER_TEMP/windows.zip"
-          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/windows.zip" | sha256sum -c -
+          if jq -e --argjson code "$(jq -r .versionCode dist/windows-update.json)" '.versionCode == $code' "$RUNNER_TEMP/windows-update.json" >/dev/null; then
+            curl --fail --silent --show-error --connect-timeout 30 --retry 3 \
+              "https://124-221-36-36.anyip.dev:8443/cliprelay/windows/$package" -o "$RUNNER_TEMP/windows.zip"
+            printf '%s  %s\n' "$digest" "$RUNNER_TEMP/windows.zip" | sha256sum -c -
+          fi

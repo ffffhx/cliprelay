@@ -113,6 +113,17 @@ class AndroidUploadTests(unittest.TestCase):
         for process in processes:
             process.kill.assert_called_once()
 
+    @patch("upload_android_release.subprocess.Popen")
+    def test_upload_disables_ssh_compression_and_dscp_qos(self, popen):
+        popen.return_value = Mock(returncode=0, poll=Mock(return_value=0))
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "release.tar"
+            archive.write_bytes(b"archive")
+            upload(archive, Path("key"), Path("hosts"))
+        command = popen.call_args[0][0]
+        self.assertIn("Compression=no", command)
+        self.assertIn("IPQoS=none", command)
+
 
 if __name__ == "__main__":
     unittest.main()

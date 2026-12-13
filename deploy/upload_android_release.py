@@ -35,8 +35,8 @@ def publication_needed(info, current):
     return False
 
 
-def fetch_manifest():
-    request = urllib.request.Request(BASE_URL + "/update.json", headers={"Cache-Control": "no-cache"})
+def fetch_manifest(manifest_url=BASE_URL + "/update.json"):
+    request = urllib.request.Request(manifest_url, headers={"Cache-Control": "no-cache"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             body = response.read(128 * 1024 + 1)
@@ -61,7 +61,8 @@ def upload(archive, key, known_hosts, attempts=2, timeout=4 * 60 * 60, idle_time
         "ssh", "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
         "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=10",
-        "-o", "ServerAliveCountMax=3", "cliprelay-updates@124.221.36.36", "publish",
+        "-o", "ServerAliveCountMax=3", "-o", "Compression=no", "-o", "IPQoS=none",
+        "cliprelay-updates@124.221.36.36", "publish",
     ]
     total = archive.stat().st_size
     # Slow cross-region links can take several hours for a 115 MiB APK.
