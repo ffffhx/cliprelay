@@ -98,6 +98,34 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'explicit publication authorization'):
             self.prepare()
 
+    def test_allow_deferred_arm64_stream_permits_arm64_only_when_x64_passed(self):
+        for arch, status in (('arm64', 'deferred'), ('x64', 'passed')):
+            directory = self.artifacts / f'ClipRelay-macOS-{arch}'
+            archive = directory / f'ClipRelay-macOS-{arch}-0.4.3.zip'
+            with zipfile.ZipFile(archive, 'a') as package:
+                prefix = 'ClipRelay.app/Contents/Resources/app/mac/'
+                for component in ('host-engine', 'host-companion'):
+                    package.writestr(prefix + component + '/manifest.json', json.dumps({'files': {'runtime': hashlib.sha256(b'payload').hexdigest()}}))
+                    package.writestr(prefix + component + '/runtime', b'payload')
+            data = release.read_json(directory / f'app-bundle-{arch}.json')
+            data.update(host=True, companion=True, streamAcceptance=status,
+                        sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), size=archive.stat().st_size)
+            self.put(directory / f'app-bundle-{arch}.json', data)
+            for kind in ('host-engine-bundle', 'host-companion-bundle', 'host-pairing-bundle', 'host-clients-bundle', 'host-background-bundle'):
+                self.put(directory / f'{kind}-{arch}.json', {'passed': True})
+            if status == 'passed':
+                for kind in ('native-stream-bundle', 'native-audio-bundle'):
+                    self.put(directory / f'{kind}-{arch}.json', {'passed': True})
+            self.put(directory / f'native-clipboard-bundle-{arch}.json',
+                     dict(arch=arch, head=self.commit, syntheticOnly=True, cases=list(range(16))))
+        release.prepare(self.artifacts, self.root / 'release', self.commit, '12345', allow_deferred_arm64_stream=True)
+        notes = (self.root / 'release/release-notes.md').read_text(encoding='utf-8')
+        self.assertIn('Intel（x64）已完成包内视频／音频串流验收', notes)
+        x64_path = self.artifacts / 'ClipRelay-macOS-x64/app-bundle-x64.json'
+        self.put(x64_path, dict(release.read_json(x64_path), streamAcceptance='deferred'))
+        with self.assertRaisesRegex(ValueError, 'explicit publication authorization'):
+            release.prepare(self.artifacts, self.root / 'release-x64-deferred', self.commit, '12345', allow_deferred_arm64_stream=True)
+
 
 if __name__ == '__main__':
     unittest.main()

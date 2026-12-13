@@ -21,7 +21,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def verify(directory, architecture, version, commit, allow_deferred_stream=False):
+def verify(directory, architecture, version, commit, allow_deferred_stream=False, allow_deferred_arm64_stream=False):
     receipt = read_json(directory / f'app-bundle-{architecture}.json')
     name = f'ClipRelay-macOS-{architecture}-{version}.zip'
     require(receipt.get('passed') is True and receipt.get('architecture') == architecture
@@ -42,7 +42,8 @@ def verify(directory, architecture, version, commit, allow_deferred_stream=False
         reports += ['host-engine-bundle', 'host-companion-bundle', 'host-pairing-bundle',
                     'host-clients-bundle', 'host-background-bundle']
         if receipt.get('streamAcceptance') == 'deferred':
-            require(allow_deferred_stream, 'Deferred streaming requires explicit publication authorization')
+            allowed = allow_deferred_stream or (allow_deferred_arm64_stream and architecture == 'arm64')
+            require(allowed, 'Deferred streaming requires explicit publication authorization')
         else:
             require(receipt.get('streamAcceptance') == 'passed', 'Unknown streaming acceptance state')
             reports += ['native-stream-bundle', 'native-audio-bundle']
@@ -77,11 +78,13 @@ def verify(directory, architecture, version, commit, allow_deferred_stream=False
     return archive, receipt
 
 
-def prepare(artifacts, output, commit, run, allow_deferred_stream=False):
+def prepare(artifacts, output, commit, run, allow_deferred_stream=False, allow_deferred_arm64_stream=False):
     require(re.fullmatch(r'[a-f0-9]{40}', commit) and re.fullmatch(r'[0-9]+', run), 'Invalid build identity')
     version = read_json(ROOT / 'windows/version.json')['versionName']
     require(re.fullmatch(r'\d+\.\d+\.\d+', version), 'Invalid release version')
-    verified = [verify(artifacts / f'ClipRelay-macOS-{arch}', arch, version, commit, allow_deferred_stream) for arch in ('arm64', 'x64')]
+    verified = [verify(artifacts / f'ClipRelay-macOS-{arch}', arch, version, commit,
+                       allow_deferred_stream=allow_deferred_stream,
+                       allow_deferred_arm64_stream=allow_deferred_arm64_stream) for arch in ('arm64', 'x64')]
     require(verified[0][1]['host'] == verified[1][1]['host'], 'Architectures must have the same capabilities')
     output.mkdir(parents=True, exist_ok=False)
     assets = {}
@@ -95,9 +98,13 @@ def prepare(artifacts, output, commit, run, allow_deferred_stream=False):
     (output / 'SHA256SUMS').write_text(''.join(f"{r['sha256']}  {r['archive']}\n" for _, r in verified), encoding='utf-8')
     minimum = '；'.join(f"{'Apple Silicon' if arch == 'arm64' else 'Intel'}：macOS {r['minimumOS']}+" for arch, r in assets.items())
     host = verified[0][1]['host']
-    deferred = any(receipt.get('streamAcceptance') == 'deferred' for _, receipt in verified)
-    acceptance = ('本次按“先发布、后验收”提供完整功能包；**包内实际视频／音频串流验收尚未完成**。'
-                  if deferred else '包内视频／音频串流验收状态见各架构下载元数据。')
+    deferred_arches = [receipt['architecture'] for _, receipt in verified if receipt.get('streamAcceptance') == 'deferred']
+    if deferred_arches == ['arm64']:
+        acceptance = 'Intel（x64）已完成包内视频／音频串流验收；Apple Silicon（arm64）因托管虚拟机无 Metal 显示输出，包内视频／音频串流验收已延后。'
+    elif deferred_arches:
+        acceptance = '本次按“先发布、后验收”提供完整功能包；**包内实际视频／音频串流验收尚未完成**。'
+    else:
+        acceptance = '包内视频／音频串流验收状态见各架构下载元数据。'
     capabilities = ('包含 Mac 被控端、远控客户端及配对剪贴板。' if host else
                     '包含配对剪贴板文字／图片收发、远程控制 Windows／其他已支持的电脑，以及内置连接组件。此版不包含 Mac 被控端；不能用它接收其他设备的远程桌面连接。')
     notes = f'''# ClipRelay macOS {version}
@@ -132,5 +139,8 @@ if __name__ == '__main__':
     parser.add_argument('--commit', required=True)
     parser.add_argument('--run', required=True)
     parser.add_argument('--allow-deferred-stream', action='store_true')
+    parser.add_argument('--allow-deferred-arm64-stream', action='store_true')
     args = parser.parse_args()
-    prepare(args.artifacts, args.output, args.commit, args.run, args.allow_deferred_stream)
+    prepare(args.artifacts, args.output, args.commit, args.run,
+            allow_deferred_stream=args.allow_deferred_stream,
+            allow_deferred_arm64_stream=args.allow_deferred_arm64_stream)

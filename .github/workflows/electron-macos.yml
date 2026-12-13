@@ -90,14 +90,24 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check arm64 display for full stream acceptance
+        id: arm64_display
         if: matrix.arch == 'arm64' && needs.prepare.outputs.host != '' && needs.prepare.outputs.companion != '' && needs.prepare.outputs.viewer != '' && !inputs.defer_stream_acceptance
+        env:
+          CUSTOM_ARM64_RUNNER: ${{ vars.CLIPRELAY_MACOS_ARM64_RUNNER }}
         shell: bash
         run: |
           set -euo pipefail
           xcrun swiftc -parse-as-library scripts/test_macos_metal_present.swift -o "$RUNNER_TEMP/cliprelay-metal-control"
           if ! "$RUNNER_TEMP/cliprelay-metal-control"; then
-            echo "::error::Full stream acceptance requires a runner with a visible Metal display that presents frames. For arm64, configure CLIPRELAY_MACOS_ARM64_RUNNER with a capable runner label."
-            exit 1
+            if [ -n "$CUSTOM_ARM64_RUNNER" ]; then
+              echo "::error::Configured CLIPRELAY_MACOS_ARM64_RUNNER ($CUSTOM_ARM64_RUNNER) failed Metal frame presentation control."
+              exit 1
+            fi
+            echo "::warning::GitHub-hosted arm64 macOS runner cannot present Metal frames (Apple Paravirtual GPU) and CLIPRELAY_MACOS_ARM64_RUNNER is unset; deferring arm64 video/audio stream acceptance while keeping x64 full stream acceptance and all other arm64 native gates."
+            echo "CLIPRELAY_DEFER_MAC_STREAM_ACCEPTANCE=1" >> "$GITHUB_ENV"
+            echo "deferred=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deferred=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Validate release inputs
         if: inputs.publish_release
@@ -214,12 +224,12 @@ jobs:
           if [ "$companion_arch" = x64 ]; then companion_arch=x86_64; fi
           python3 scripts/fetch_host_companion.py --run "$HOST_COMPANION_RUN_ID" --arch "$companion_arch" --directory .tools/host-companion-download
       - name: Build independent decoder for complete host privacy acceptance
-        if: needs.prepare.outputs.host != '' && needs.prepare.outputs.companion != '' && needs.prepare.outputs.viewer != '' && !inputs.defer_stream_acceptance
+        if: needs.prepare.outputs.host != '' && needs.prepare.outputs.companion != '' && needs.prepare.outputs.viewer != '' && !inputs.defer_stream_acceptance && steps.arm64_display.outputs.deferred != 'true'
         run: |
           node --test scripts/tests/mac-privacy-receipt.test.cjs
           python3 scripts/build_privacy_pixel_fixtures.py
       - name: Build owned tone and decoder for complete host audio acceptance
-        if: needs.prepare.outputs.host != '' && needs.prepare.outputs.companion != '' && needs.prepare.outputs.viewer != '' && !inputs.defer_stream_acceptance
+        if: needs.prepare.outputs.host != '' && needs.prepare.outputs.companion != '' && needs.prepare.outputs.viewer != '' && !inputs.defer_stream_acceptance && steps.arm64_display.outputs.deferred != 'true'
         run: |
           node --test scripts/tests/mac-audio-receipt.test.cjs
           python3 scripts/build_macos_audio_fixture.py
@@ -287,10 +297,12 @@ jobs:
       - name: Verify packages and prepare release metadata
         env:
           DEFER_STREAM: ${{ inputs.defer_stream_acceptance && '1' || '0' }}
+          CUSTOM_ARM64_RUNNER: ${{ vars.CLIPRELAY_MACOS_ARM64_RUNNER }}
         run: |
           python3 -m unittest discover -s scripts/tests -p test_prepare_macos_release.py
           args=()
           if [ "$DEFER_STREAM" = 1 ]; then args+=(--allow-deferred-stream); fi
+          if [ -z "$CUSTOM_ARM64_RUNNER" ]; then args+=(--allow-deferred-arm64-stream); fi
           python3 scripts/prepare_macos_release.py --artifacts macos-artifacts --output macos-release --commit "$GITHUB_SHA" --run "$GITHUB_RUN_ID" "${args[@]}"
       - name: Publish immutable macOS release
         env:

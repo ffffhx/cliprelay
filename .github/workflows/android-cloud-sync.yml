@@ -66,8 +66,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -n "$DEPLOY_KEY"
-          test -n "$KNOWN_HOSTS"
+          if [ -z "$DEPLOY_KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
+            echo "::warning::CLIPRELAY_UPDATES_SSH_KEY or CLIPRELAY_UPDATES_KNOWN_HOSTS is not configured; skipping Tencent Cloud Android sync."
+            exit 0
+          fi
           mkdir -m 700 "$RUNNER_TEMP/cliprelay-ssh"
           key="$RUNNER_TEMP/cliprelay-ssh/key"
           hosts="$RUNNER_TEMP/cliprelay-ssh/known_hosts"
