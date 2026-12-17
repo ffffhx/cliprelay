@@ -172,7 +172,7 @@ class AndroidUploadTests(unittest.TestCase):
     @patch("upload_android_release.urllib.request.urlopen")
     def test_fetch_manifest_returns_none_on_404_without_retry(self, urlopen, sleep):
         urlopen.side_effect = urllib.error.HTTPError(
-            BASE_URL + "/update.json", 404, "Not Found", hdrs=None, fp=None
+            BASE_URL + "/update.json", 404, "Not Found", hdrs=None, fp=io.BytesIO()
         )
         self.assertIsNone(fetch_manifest())
         urlopen.assert_called_once()
@@ -184,7 +184,7 @@ class AndroidUploadTests(unittest.TestCase):
         payload = json.dumps(self.info).encode("utf-8")
         urlopen.side_effect = [
             urllib.error.HTTPError(
-                BASE_URL + "/update.json", 503, "Service Unavailable", hdrs=None, fp=None
+                BASE_URL + "/update.json", 503, "Service Unavailable", hdrs=None, fp=io.BytesIO()
             ),
             _FakeResponse(payload),
         ]
@@ -196,10 +196,11 @@ class AndroidUploadTests(unittest.TestCase):
         urlopen.reset_mock()
         sleep.reset_mock()
         urlopen.side_effect = urllib.error.HTTPError(
-            BASE_URL + "/update.json", 403, "Forbidden", hdrs=None, fp=None
+            BASE_URL + "/update.json", 403, "Forbidden", hdrs=None, fp=io.BytesIO()
         )
-        with self.assertRaises(urllib.error.HTTPError):
+        with self.assertRaises(urllib.error.HTTPError) as raised:
             fetch_manifest()
+        raised.exception.close()
         urlopen.assert_called_once()
         sleep.assert_not_called()
 

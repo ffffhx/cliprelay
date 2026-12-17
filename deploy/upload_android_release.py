@@ -51,9 +51,11 @@ def fetch_manifest(manifest_url=BASE_URL + "/update.json", attempts=4, timeout=3
                 return json.loads(body)
         except urllib.error.HTTPError as error:
             if error.code == 404:
+                error.close()
                 return None
             if error.code not in RETRYABLE_HTTP_STATUSES or attempt == attempts:
                 raise
+            error.close()
             delay = retry_delay * (2 ** (attempt - 1))
             print(
                 f"Manifest fetch attempt {attempt}/{attempts} failed with HTTP {error.code}; "
@@ -160,6 +162,7 @@ def verify_cloud(info, attempts=3, timeout=30, retry_delay=5, deadline_seconds=3
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise
+            error.close()
             delay = min(retry_delay * (2 ** (attempt - 1)), remaining)
             print(
                 f"Cloud APK download attempt {attempt}/{attempts} failed with HTTP {error.code}; "
