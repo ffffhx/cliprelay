@@ -27,12 +27,14 @@ const {HostPermissionController,message:hostPermissionMessage}=require('./host-p
 const {HostController,message:hostMessage}=require('./host-controller.cjs');
 const {HostNotices}=require('./host-notices.cjs');
 const {LoginStartup}=require('./login-startup.cjs');
+const {AiController}=require('../ai-controller.cjs');
+const {AiServer}=require('../ai-server.cjs');
 let appUpdates;
 let developmentInfo;
 try { developmentInfo = require('../development-build.json'); } catch {}
 app.setName('ClipRelay');
 app.setPath('userData',path.join(app.getPath('appData'),'ClipRelay'));
-let tray,bonjour,service,receiver,chooser,scanning=0,config,legacyChanging=false,paired,viewer,network,files,terminal,bitrate,displays,privacy,audioMute,sessionLock,wake,clipboardSync,hostPermissions,host,hostNotices,permissionQuit=false,permissionQuitReady=false;
+let tray,bonjour,service,receiver,chooser,scanning=0,config,legacyChanging=false,paired,viewer,network,files,terminal,bitrate,displays,privacy,audioMute,sessionLock,wake,clipboardSync,hostPermissions,host,hostNotices,ai,aiServer,aiError,permissionQuit=false,permissionQuitReady=false;
 const windows=new Map();
 const page=path.join(__dirname,'ui.html');const pageURL=pathToFileURL(page).href;
 const pairedSnapshot=()=>{bitrate.reconcile();displays.reconcile();privacy.reconcile();audioMute.reconcile();sessionLock.reconcile();wake.reconcile();clipboardSync.reconcile();return {...paired.snapshot(),viewer:viewer.snapshot(),network:network.snapshot(),files:files.snapshot(),bitrate:bitrate.snapshot(),displays:displays.snapshot(),privacy:privacy.snapshot(),audioMute:audioMute.snapshot(),sessionLock:sessionLock.snapshot(),wake:wake.snapshot(),clipboardSync:clipboardSync.snapshot()};};
@@ -40,16 +42,24 @@ if(!app.requestSingleInstanceLock())app.quit();
 else{
   app.on('window-all-closed',()=>{});
   app.on('before-quit',event=>{
-    if((!hostPermissions && !host) || permissionQuitReady)return;
+    if((!hostPermissions && !host && !aiServer) || permissionQuitReady)return;
     event.preventDefault();if(permissionQuit)return;permissionQuit=true;
     clipboardSync?.close();hostNotices?.close();
+    const closeAi=()=>{
+      if(!aiServer)return Promise.resolve();
+      let timer;
+      return Promise.race([
+        Promise.resolve().then(()=>aiServer.close()).catch(()=>{}),
+        new Promise(resolve=>{timer=setTimeout(resolve,5000);timer?.unref?.();})
+      ]).finally(()=>{if(typeof clearTimeout==='function')clearTimeout(timer);});
+    };
     // Electron assigns its native quitting flag after before-quit returns.
     // Retrying from cleanup microtasks can reenter that cancelled event and
     // leave closed windows with a live process. Resume on the next event turn.
-    Promise.all([hostPermissions?.close(),host?.close()]).then(()=>setImmediate(()=>{permissionQuitReady=true;app.quit();}));
+    Promise.all([hostPermissions?.close(),host?.close(),closeAi()]).then(()=>setImmediate(()=>{permissionQuitReady=true;app.quit();}));
   });
   app.whenReady().then(start).catch(error=>{require('electron').dialog.showErrorBox('ClipRelay',error.code==='EADDRINUSE'?'ClipRelay 端口已被占用。请先停用 Hammerspoon 中的 ClipRelay，再重新打开。':error.message);app.quit();});
-  app.on('will-quit',()=>{scanning++;clipboardSync?.close();wake?.close();sessionLock?.close();audioMute?.close();privacy?.close();displays?.close();bitrate?.close();terminal?.close();files?.close();viewer?.stop();paired?.close();network?.close();globalShortcut.unregisterAll();receiver?.close();service?.stop();bonjour?.destroy();tray?.destroy();});
+  app.on('will-quit',()=>{scanning++;void aiServer?.close();clipboardSync?.close();wake?.close();sessionLock?.close();audioMute?.close();privacy?.close();displays?.close();bitrate?.close();terminal?.close();files?.close();viewer?.stop();paired?.close();network?.close();globalShortcut.unregisterAll();receiver?.close();service?.stop();bonjour?.destroy();tray?.destroy();});
 }
 function openWindow(kind,data,options){
   const window=new BrowserWindow({frame:false,show:false,resizable:false,skipTaskbar:true,backgroundColor:'#00000000',transparent:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true},...options});
@@ -198,6 +208,9 @@ async function start(){
   createTray();publish();
   paired.start();
   network.reconcile();
+  ai=new AiController({getClient:()=>({paired,network,direct:{busy:false}}),directory:{snapshot:()=>({devices:[],error:'',refreshing:false})}});
+  aiServer=new AiServer({directory:app.getPath('userData'),controller:ai});
+  void aiServer.start().catch(error=>{aiError=error?.code||'AI_UNAVAILABLE';});
   ipcMain.handle('mac:request',async(event,action,data)=>{
     const entry=windows.get(event.sender.id);
     if(!entry || event.senderFrame!==event.sender.mainFrame || !event.senderFrame.url.startsWith(pageURL+'?'))throw new Error('Unknown renderer');
