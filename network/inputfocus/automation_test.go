@@ -1,8 +1,11 @@
 package inputfocus
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,4 +78,119 @@ func TestAutomationUnknownResultIsNotRetried(t *testing.T) {
 	if response.Code != 503 || actions != 1 || !strings.Contains(response.Body.String(), "AUTOMATION_OUTCOME_UNKNOWN") {
 		t.Fatal(response.Code, actions, response.Body.String())
 	}
+}
+
+func TestAutomationThroughWindowsLocalPairingTLSService(t *testing.T) {
+	executable := buildProbeOwnerFixture(t)
+	directory, cert, access := hostServerFixture(t)
+	journal := filepath.Join(directory, "automation-worker.jsonl")
+	t.Setenv("CLIPRELAY_AUTOMATION_FIXTURE_JOURNAL", journal)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	listeners, err := listenHost(ctx, hostLoopbackConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listeners.close()
+	ready, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		_ = serveWithLocalPairing(ctx, directory, executable, access,
+			func(context.Context, string) (*hostListeners, error) { return listeners, nil },
+			func() error { close(ready); return nil })
+	}()
+	t.Cleanup(func() { cancel(); waitHostSignal(t, finished, "Automation service teardown") })
+	waitHostSignal(t, ready, "Automation service readiness")
+	client := hostFixtureClient(t, cert)
+	url := "https://" + listeners.control.Addr().String() + "/v1/automation"
+	response, err := client.Post(url, "application/json", strings.NewReader(`{"op":"capabilities"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply automationReply
+	err = json.NewDecoder(response.Body).Decode(&reply)
+	response.Body.Close()
+	if err != nil || response.StatusCode != 200 || !reply.OK {
+		t.Fatalf("Windows local-pairing service did not reach automation worker: HTTP %d, %+v, %v", response.StatusCode, reply, err)
+	}
+	var result struct {
+		Protocol int    `json:"protocol"`
+		Windows  bool   `json:"windows"`
+		Owner    string `json:"owner"`
+	}
+	if json.Unmarshal(reply.Result, &result) != nil || result.Protocol != 1 || !result.Windows || result.Owner != displayOwner(cert.Certificate[0]) {
+		t.Fatal("actual TLS certificate identity or automation reply lost", string(reply.Result))
+	}
+	// Keep the TLS connection open while revoking its certificate: each request
+	// still has to check the current registry rather than trust the handshake.
+	filePairing(t, filepath.Join(directory, "clients.json"))
+	response, err = client.Post(url, "application/json", strings.NewReader(`{"op":"capabilities"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != 403 {
+		t.Fatal("revoked TLS client retained automation access", response.StatusCode)
+	}
+	cancel()
+	waitHostSignal(t, finished, "Automation service cancellation")
+	file, err := os.Open(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	capabilities := 0
+	var last map[string]any
+	for scanner.Scan() {
+		if json.Unmarshal(scanner.Bytes(), &last) != nil {
+			t.Fatal("invalid worker journal")
+		}
+		if last["op"] == "capabilities" {
+			capabilities++
+		}
+	}
+	if scanner.Err() != nil {
+		t.Fatal(scanner.Err())
+	}
+	owners, ok := last["owners"].([]any)
+	if capabilities != 1 || last["op"] != "sync" || !ok || len(owners) != 0 {
+		t.Fatal("revocation reached worker or teardown did not withdraw authorization", capabilities, last)
+	}
+	assertHostPortsFree(t, listeners)
+}
+
+func TestAutomationUnavailableWithoutNativeWorkerInManagedHost(t *testing.T) {
+	directory, cert, access := hostServerFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	listeners, err := listenHost(ctx, hostLoopbackConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listeners.close()
+	ready, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		_ = serveHostWithEngineAccess(ctx, directory, "", access, true,
+			func(context.Context, string) (*hostListeners, error) { return listeners, nil },
+			func() error { close(ready); return nil })
+	}()
+	t.Cleanup(func() { cancel(); waitHostSignal(t, finished, "Managed host automation teardown") })
+	waitHostSignal(t, ready, "Managed host readiness")
+	client := hostFixtureClient(t, cert)
+	url := "https://" + listeners.control.Addr().String() + "/v1/automation"
+	response, err := client.Post(url, "application/json", strings.NewReader(`{"op":"capabilities"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply automationReply
+	err = json.NewDecoder(response.Body).Decode(&reply)
+	response.Body.Close()
+	if err != nil || response.StatusCode != 503 || reply.OK || reply.Code != "AUTOMATION_UNAVAILABLE" {
+		t.Fatalf("managed host without native worker did not return AUTOMATION_UNAVAILABLE: HTTP %d, %+v, %v", response.StatusCode, reply, err)
+	}
+	cancel()
+	waitHostSignal(t, finished, "Managed host cancellation")
+	assertHostPortsFree(t, listeners)
 }
