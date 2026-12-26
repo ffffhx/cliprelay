@@ -592,11 +592,9 @@ func serveHostWithEngineAccess(ctx context.Context, dir, executable string, acce
 	terminal := &probe{ctx: ctx, executable: executable, argument: "--terminal-probe", maxOutput: 65536, timeout: 8 * time.Second}
 	herdr := &probe{ctx: ctx, executable: executable, argument: "--herdr-probe", maxOutput: 1024 * 1024, timeout: 25 * time.Second}
 	automation := &probe{ctx: ctx, executable: executable, argument: "--automation-probe", maxOutput: 4 * 1024 * 1024, timeout: 40 * time.Second}
-	if managed {
-		automation.executable = ""
-	} // Windows desktop worker; explicit unsupported elsewhere.
 	// Local pairing also uses managed admission on Windows. Keep its supplied
-	// Herdr worker; application-owned Mac hosts already supply an empty path.
+	// Herdr and automation workers; application-owned Mac hosts already supply
+	// an empty path.
 	if managed {
 		if err := configureManagedTerminal(terminal, dir); err != nil {
 			return err
