@@ -95,6 +95,11 @@ class AiServer{
         Promise.resolve().then(async()=>{
           if(cliMode&&lease){this.cli.current(lease);this.cli.touch(lease);}
           if(message.method==='devices')return this.controller.devices();
+          if(message.method==='pair'){
+            if(lease)throw fault('AUTOMATION_BAD_REQUEST');
+            if(typeof this.controller.pair!=='function')throw fault('AUTOMATION_UNSUPPORTED');
+            return this.controller.pair(message.params?.code);
+          }
           if(cliMode){
             if(message.method==='connect'){
               if(lease)throw fault('AUTOMATION_BAD_REQUEST');

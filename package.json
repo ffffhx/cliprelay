@@ -13,6 +13,7 @@
     "build:mac": "node windows/electron/build-macos.cjs",
     "start:windows": "powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File windows/start.ps1 -OpenSettings",
     "dev": "node scripts/dev.cjs",
-    "app": "node windows/electron/lifecycle.cjs"
+    "app": "node windows/electron/lifecycle.cjs",
+    "pair": "node windows/electron/ai-pair.cjs"
   }
 }
