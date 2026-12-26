@@ -43,7 +43,7 @@ async function build(){
       fs.cpSync(artifact,path.join(source,'mac','stream-viewer'),{recursive:true,verbatimSymlinks:true});
     }
     fs.writeFileSync(path.join(source,'main.js'),"require('./mac/main.cjs');\n");
-    fs.copyFileSync(path.join(__dirname,'lifecycle.cjs'),path.join(source,'lifecycle.cjs'));
+    for(const file of ['lifecycle.cjs','ai-server.cjs','ai-controller.cjs','ai-cli-leases.cjs'])fs.copyFileSync(path.join(__dirname,file),path.join(source,file));
     if(development){fs.copyFileSync(path.join(__dirname,'development.cjs'),path.join(source,'development.cjs'));fs.writeFileSync(path.join(source,'development-build.json'),JSON.stringify({sourceRoot:repo}));}
     for(const name of ['package.json','package-lock.json'])fs.copyFileSync(path.join(__dirname,name),path.join(source,name));
     fs.copyFileSync(path.join(repo,'LICENSE'),path.join(source,'LICENSE'));

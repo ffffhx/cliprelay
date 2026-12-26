@@ -18,13 +18,14 @@ class AiController{
   constructor({getClient,directory,request:send=request,now=Date.now}){Object.assign(this,{getClient,directory,send,now});this.sessions=new Map();this.connecting=false;this.closed=false;}
   async devices(){
     const client=this.getClient();
-    return {devices:[...this.directory.snapshot().devices.map(d=>({id:'directory:'+d.id,name:d.name,platform:d.platform,connectable:d.connectable})),...client.paired.store.hosts().map(h=>({id:'paired:'+h.id,name:h.name,connectable:h.enabled&&!h.routeBlocked}))]};
+    const directoryDevices=this.directory?.snapshot?this.directory.snapshot().devices:[];
+    return {devices:[...directoryDevices.map(d=>({id:'directory:'+d.id,name:d.name,platform:d.platform,connectable:d.connectable})),...client.paired.store.hosts().map(h=>({id:'paired:'+h.id,name:h.name,connectable:h.enabled&&!h.routeBlocked&&h.routeReady!==false}))]};
   }
   async connect(owner,device){
     if(this.closed||this.connecting)throw fault('AUTOMATION_BUSY');
     if(this.sessions.size>=8)throw fault('AUTOMATION_CAPACITY');
     const client=this.getClient();
-    if(client.direct.busy||client.paired.pairController||client.network.pairAbort)throw fault('PAIRING_BUSY');
+    if(client.direct?.busy||client.paired.pairController||client.network?.pairAbort)throw fault('PAIRING_BUSY');
     this.connecting=true;
     try{
       let host;

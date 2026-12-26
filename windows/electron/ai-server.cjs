@@ -1,17 +1,72 @@
 'use strict';
-const net=require('node:net'),fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const net=require('node:net'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),crypto=require('node:crypto');
 const {fault}=require('./mac/paired-transport.cjs');
 const {AiCliLeases}=require('./ai-cli-leases.cjs');
+const socketPattern=/^(?:ai|cliprelay-ai)-[a-f0-9]{16}\.sock$/;
+function socketAlive(socketPath){
+  return new Promise(resolve=>{
+    let settled=false;
+    const finish=alive=>{if(settled)return;settled=true;clearTimeout(timer);socket.destroy();resolve(alive);};
+    const socket=net.createConnection(socketPath);
+    const timer=setTimeout(()=>finish(true),150);timer.unref?.();
+    socket.once('connect',()=>finish(true));
+    socket.once('error',error=>finish(error?.code!=='ECONNREFUSED'&&error?.code!=='ENOENT'));
+  });
+}
+async function cleanupStaleSockets(directory,endpointFile){
+  if(process.platform==='win32')return;
+  const candidates=new Set();
+  try{
+    for(const entry of fs.readdirSync(directory)){
+      if(socketPattern.test(entry))candidates.add(path.join(directory,entry));
+    }
+  }catch{}
+  try{
+    const previous=JSON.parse(fs.readFileSync(endpointFile,'utf8'));
+    if(typeof previous?.address==='string'&&path.isAbsolute(previous.address)&&socketPattern.test(path.basename(previous.address))){
+      const dir=path.dirname(previous.address);
+      if(dir===path.resolve(directory)||dir===path.resolve(os.tmpdir()))candidates.add(previous.address);
+    }
+  }catch{}
+  for(const candidate of candidates){
+    try{
+      if(!fs.lstatSync(candidate).isSocket())continue;
+      if(!await socketAlive(candidate))fs.unlinkSync(candidate);
+    }catch{}
+  }
+}
+function allocateAddress(directory){
+  if(process.platform==='win32')return '\\\\.\\pipe\\ClipRelay-AI-'+crypto.randomBytes(16).toString('hex');
+  const preferred=path.join(directory,'ai-'+crypto.randomBytes(8).toString('hex')+'.sock');
+  if(Buffer.byteLength(preferred)<100)return preferred;
+  return path.join(os.tmpdir(),'cliprelay-ai-'+crypto.randomBytes(8).toString('hex')+'.sock');
+}
 class AiServer{
   constructor({directory,controller,now}){this.directory=directory;this.controller=controller;this.file=path.join(directory,'ai-endpoint.json');this.connections=new Set();this.cli=new AiCliLeases(controller,now);}
   async start(){
     if(this.server?.listening)return;
+    fs.mkdirSync(this.directory,{recursive:true});
+    await cleanupStaleSockets(this.directory,this.file);
     this.token=crypto.randomBytes(32).toString('hex');
-    this.address=process.platform==='win32'?'\\\\.\\pipe\\ClipRelay-AI-'+crypto.randomBytes(16).toString('hex'):path.join(this.directory,'ai-'+crypto.randomBytes(8).toString('hex')+'.sock');
-    this.server=net.createServer(socket=>this.accept(socket));
-    await new Promise((resolve,reject)=>{this.server.once('error',reject);this.server.listen(this.address,resolve);});
+    this.address=allocateAddress(this.directory);
+    const server=net.createServer(socket=>this.accept(socket));
+    this.server=server;
+    await new Promise((resolve,reject)=>{
+      server.once('error',reject);
+      server.listen(this.address,()=>{server.removeListener('error',reject);server.on('error',()=>{});resolve();});
+    });
     const temporary=this.file+'.'+crypto.randomBytes(8).toString('hex');
-    fs.writeFileSync(temporary,JSON.stringify({protocol:1,address:this.address,token:this.token,pid:process.pid}),{mode:0o600,flag:'wx'});fs.renameSync(temporary,this.file);
+    try{
+      if(process.platform!=='win32')fs.chmodSync(this.address,0o600);
+      fs.writeFileSync(temporary,JSON.stringify({protocol:1,address:this.address,token:this.token,pid:process.pid}),{mode:0o600,flag:'wx'});
+      fs.renameSync(temporary,this.file);
+    }catch(error){
+      try{fs.unlinkSync(temporary);}catch{}
+      this.server=null;
+      await new Promise(resolve=>server.close(()=>resolve()));
+      if(process.platform!=='win32'){try{fs.unlinkSync(this.address);}catch{}}
+      throw error;
+    }
     this.leaseTimer=setInterval(()=>{void this.cli.maintain().catch(()=>{});},5000);this.leaseTimer.unref();
   }
   accept(socket){
@@ -68,9 +123,16 @@ class AiServer{
     const authTimer=setTimeout(()=>{if(!authenticated)socket.destroy();},5000);authTimer.unref();socket.once('close',()=>clearTimeout(authTimer));
   }
   async close(){
-    clearInterval(this.leaseTimer);this.cli.entries.clear();
+    clearInterval(this.leaseTimer);this.leaseTimer=null;this.cli.entries.clear();
     for(const socket of this.connections)socket.destroy();
-    this.server?.close();
+    const server=this.server;this.server=null;
+    if(server){
+      await new Promise(resolve=>{
+        if(server.listening)server.close(()=>resolve());
+        else{try{server.close();}catch{}resolve();}
+      });
+    }
+    if(process.platform!=='win32'&&this.address){try{fs.unlinkSync(this.address);}catch{}}
     try{const current=JSON.parse(fs.readFileSync(this.file,'utf8'));if(current.token===this.token)fs.unlinkSync(this.file);}catch{}
     await this.controller.close();
   }
