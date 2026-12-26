@@ -15,14 +15,43 @@ async function request(host,identity,body,signal){
   return reply;
 }
 class AiController{
-  constructor({getClient,directory,request:send=request,now=Date.now}){Object.assign(this,{getClient,directory,send,now});this.sessions=new Map();this.connecting=false;this.closed=false;}
+  constructor({getClient,directory,request:send=request,now=Date.now}){Object.assign(this,{getClient,directory,send,now});this.sessions=new Map();this.connecting=false;this.pairing=false;this.closed=false;}
   async devices(){
     const client=this.getClient();
     const directoryDevices=this.directory?.snapshot?this.directory.snapshot().devices:[];
     return {devices:[...directoryDevices.map(d=>({id:'directory:'+d.id,name:d.name,platform:d.platform,connectable:d.connectable})),...client.paired.store.hosts().map(h=>({id:'paired:'+h.id,name:h.name,connectable:h.enabled&&!h.routeBlocked&&h.routeReady!==false}))]};
   }
+  async pair(code){
+    if(this.closed||this.connecting||this.pairing)throw fault('AUTOMATION_BUSY');
+    if(typeof code!=='string'||!/^[0-9]{8}$/.test(code))throw fault('INVALID_PAIRING_CODE');
+    const client=this.getClient();
+    if(client.direct?.busy||client.paired?.pairController||client.network?.pairAbort)throw fault('PAIRING_BUSY');
+    if(!client.network||typeof client.network.claim!=='function')throw fault('NETWORK_UNAVAILABLE');
+    const beforeCatalog=new Map((client.network.catalog?.records?.()||[]).map(r=>[r.id,r.deviceId]));
+    const beforeHosts=new Set((client.paired.store.hosts()||[]).map(h=>h.id));
+    this.pairing=true;
+    try{
+      client.network.claim(code);
+      await client.network.pairTask;
+      if(this.closed)throw fault('CANCELLED');
+      if(client.network.pairing?.state!=='paired')throw fault(client.network.pairing?.error||'NETWORK_CONNECTION_FAILED');
+      client.network.reconcile?.();
+      client.paired.reconcileRoutes?.();
+      const afterRecords=client.network.catalog?.records?.()||[];
+      const changedRecord=afterRecords.find(r=>beforeCatalog.get(r.id)!==r.deviceId);
+      const hosts=client.paired.store.hosts()||[];
+      const host=(changedRecord&&hosts.find(h=>h.networkId===changedRecord.id))
+        ||hosts.find(h=>!beforeHosts.has(h.id))
+        ||hosts.find(h=>h.networkId);
+      if(!host)throw fault('NETWORK_CONNECTION_FAILED');
+      return {
+        paired:true,
+        device:{id:'paired:'+host.id,name:host.name,connectable:host.enabled&&!host.routeBlocked&&host.routeReady!==false}
+      };
+    }finally{this.pairing=false;}
+  }
   async connect(owner,device){
-    if(this.closed||this.connecting)throw fault('AUTOMATION_BUSY');
+    if(this.closed||this.connecting||this.pairing)throw fault('AUTOMATION_BUSY');
     if(this.sessions.size>=8)throw fault('AUTOMATION_CAPACITY');
     const client=this.getClient();
     if(client.direct?.busy||client.paired.pairController||client.network?.pairAbort)throw fault('PAIRING_BUSY');
@@ -90,6 +119,6 @@ class AiController{
     return healthy;
   }
   async release(owner){for(const session of [...this.sessions.values()])if(session.owner===owner){if(session.busy){session.abandoned=true;continue;}try{await this.disconnect(owner,session.id);}catch{this.sessions.delete(session.id);}}}
-  async close(){this.closed=true;for(const owner of new Set([...this.sessions.values()].map(s=>s.owner)))await this.release(owner);}
+  async close(){this.closed=true;if(this.pairing){try{this.getClient()?.network?.cancelPair?.();}catch{}}for(const owner of new Set([...this.sessions.values()].map(s=>s.owner)))await this.release(owner);}
 }
 module.exports={AiController,request,operations};

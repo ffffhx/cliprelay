@@ -11,6 +11,7 @@ const {once}=require('node:events');
 const {pathToFileURL}=require('node:url');
 const {AiController}=require('../electron/ai-controller.cjs');
 const {AiServer}=require('../electron/ai-server.cjs');
+const {pairByCode,resolveEndpointFile}=require('../electron/ai-pair.cjs');
 
 async function cliConnect(endpointFile,extra={}){
   const endpoint=JSON.parse(fs.readFileSync(endpointFile,'utf8'));
@@ -223,11 +224,117 @@ test('macOS main.cjs wires AiServer to userData, exposes paired hosts via AiCont
   assert.equal(fs.existsSync(endpoint.address),false,'before-quit must remove Unix socket');
 });
 
-test('build-macos.cjs bundles ai-server, ai-controller and ai-cli-leases for packaged macOS apps',()=>{
+test('build-macos.cjs bundles ai-server, ai-controller, ai-cli-leases and ai-pair for packaged macOS apps',()=>{
   const source=fs.readFileSync(path.join(__dirname,'../electron/build-macos.cjs'),'utf8');
-  for(const file of ['ai-server.cjs','ai-controller.cjs','ai-cli-leases.cjs']){
+  for(const file of ['ai-server.cjs','ai-controller.cjs','ai-cli-leases.cjs','ai-pair.cjs']){
     assert.ok(source.includes(file),`build-macos.cjs must package ${file}`);
   }
+});
+
+test('AiController.pair validates code, prevents concurrent connect/pair, invokes network.claim, and returns paired device metadata only',async()=>{
+  const records=[],hosts=[];
+  let reconcileCount=0,reconcileRoutesCount=0,cancelCount=0,claimResolve,nextError=null;
+  const hostId='9'.repeat(64);
+  const network={
+    pairing:{state:'idle'},
+    pairAbort:null,
+    catalog:{records:()=>records.map(r=>({...r}))},
+    claim(code){
+      this.pairing={state:'preparing'};
+      this.pairAbort={abort(){cancelCount++;}};
+      this.pairTask=(async()=>{
+        await new Promise(resolve=>{claimResolve=resolve;});
+        this.pairAbort=null;
+        if(nextError){this.pairing={state:'error',error:nextError};return;}
+        const rec={id:'a'.repeat(32),deviceId:'1'.repeat(24),peerId:'2'.repeat(24),name:'UCKF',enabled:true};
+        records.push(rec);
+        hosts.push({id:hostId,name:'UCKF',enabled:true,networkId:rec.id,routeReady:true,certificate:'SECRET_CERT'});
+        this.pairing={state:'paired'};
+      })();
+      return {code};
+    },
+    reconcile(){reconcileCount++;},
+    cancelPair(){cancelCount++;}
+  };
+  const controller=new AiController({
+    getClient:()=>({
+      paired:{store:{hosts:()=>hosts,identity:async()=>({cert:'c',key:'k'})},reconcileRoutes(){reconcileRoutesCount++;}},
+      network,
+      direct:{busy:false}
+    }),
+    directory:{snapshot:()=>({devices:[]})}
+  });
+
+  await assert.rejects(controller.pair('1234'),{code:'INVALID_PAIRING_CODE'});
+  await assert.rejects(controller.pair('abcdefgh'),{code:'INVALID_PAIRING_CODE'});
+
+  const pending=controller.pair('98038009');
+  await assert.rejects(controller.pair('11112222'),{code:'AUTOMATION_BUSY'});
+  await assert.rejects(controller.connect('alice','paired:'+hostId),{code:'AUTOMATION_BUSY'});
+  claimResolve();
+  const result=await pending;
+  assert.deepEqual(result,{paired:true,device:{id:'paired:'+hostId,name:'UCKF',connectable:true}});
+  assert.equal('certificate' in result.device,false,'pair reply must never expose certificates or keys');
+  assert.equal(reconcileCount,1);
+  assert.equal(reconcileRoutesCount,1);
+
+  nextError='PAIRING_CODE_EXPIRED';
+  const failing=controller.pair('87654321');
+  claimResolve();
+  await assert.rejects(failing,{code:'PAIRING_CODE_EXPIRED'});
+  assert.equal(cancelCount,0);
+});
+
+test('AiServer exposes pair over 0600 local socket, rejects lease-bound sockets, and works with ai-pair.cjs helper',async t=>{
+  if(process.platform==='win32')return;
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cr-mac-pair-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+
+  const pairedCodes=[];
+  const controller={
+    devices:async()=>({devices:pairedCodes.length?[{id:'paired:'+'f'.repeat(64),name:'UCKF',connectable:true}]:[]}),
+    pair:async code=>{
+      if(!/^[0-9]{8}$/.test(code))throw Object.assign(new Error('INVALID_PAIRING_CODE'),{code:'INVALID_PAIRING_CODE'});
+      pairedCodes.push(code);
+      return {paired:true,device:{id:'paired:'+'f'.repeat(64),name:'UCKF',connectable:true}};
+    },
+    connect:async(_owner,deviceId)=>({session:'a'.repeat(32),deviceId,name:'UCKF',capabilities:{windows:true}}),
+    execute:async()=>({requestId:'b'.repeat(32),result:{}}),
+    disconnect:async()=>({closed:true}),
+    heartbeat:async()=>true,
+    release:async()=>{},
+    close:async()=>{}
+  };
+  const server=new AiServer({directory:dir,controller});
+  await server.start();
+  t.after(async()=>{await server.close();});
+
+  // End-to-end pair via ai-pair.cjs helper.
+  const paired=await pairByCode('98038009',{endpointFile:server.file});
+  assert.deepEqual(paired,{paired:true,device:{id:'paired:'+'f'.repeat(64),name:'UCKF',connectable:true}});
+  assert.deepEqual(pairedCodes,['98038009']);
+
+  // Reject invalid code before opening a socket.
+  await assert.rejects(pairByCode('bad'),{code:'INVALID_PAIRING_CODE'});
+
+  // Lease-attached CLI socket must not call pair.
+  const cli=await cliConnect(server.file);
+  const conn=await cli.call({method:'connect',params:{deviceId:'paired:'+'f'.repeat(64),leaseSeconds:120}});
+  assert.equal(conn.ok,true);
+  const forbidden=await cli.call({method:'pair',params:{code:'12345678'}});
+  assert.equal(forbidden.ok,false);
+  assert.equal(forbidden.code,'AUTOMATION_BAD_REQUEST');
+  await cli.call({method:'disconnect',params:{session:conn.result.session}});
+  cli.close();
+
+  // resolveEndpointFile falls back to real userInfo().homedir when $HOME is overridden.
+  const fakeHome=fs.mkdtempSync(path.join(os.tmpdir(),'cr-fake-home-'));
+  const realHome=fs.mkdtempSync(path.join(os.tmpdir(),'cr-real-home-'));
+  t.after(()=>{fs.rmSync(fakeHome,{recursive:true,force:true});fs.rmSync(realHome,{recursive:true,force:true});});
+  const realEndpoint=path.join(realHome,'Library','Application Support','ClipRelay','ai-endpoint.json');
+  fs.mkdirSync(path.dirname(realEndpoint),{recursive:true});
+  fs.writeFileSync(realEndpoint,'{}');
+  assert.equal(resolveEndpointFile({env:{HOME:fakeHome},platform:'darwin',homedir:()=>fakeHome,userInfo:()=>({homedir:realHome})}),realEndpoint);
 });
 
 test('AiServer close preserves a newer server endpoint file and AiController handles macOS clients without DirectConnection',async t=>{
