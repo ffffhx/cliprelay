@@ -194,3 +194,40 @@ func TestAutomationUnavailableWithoutNativeWorkerInManagedHost(t *testing.T) {
 	waitHostSignal(t, finished, "Managed host cancellation")
 	assertHostPortsFree(t, listeners)
 }
+
+func TestProbeCapturesSanitizedDesktopUserWorkerDiagnostic(t *testing.T) {
+	executable := buildProbeOwnerFixture(t)
+
+	t.Run("retains allowlisted DESKTOP_USER_WORKER diagnostic", func(t *testing.T) {
+		t.Setenv("CLIPRELAY_AUTOMATION_FIXTURE_FAIL_STDERR", "DESKTOP_USER_WORKER create 1314\r\n")
+		p := &probe{executable: executable, argument: "--automation-probe"}
+		defer p.close()
+		_, err := p.read(`{"op":"sync","owners":[]}`)
+		if err == nil || !strings.Contains(err.Error(), "DESKTOP_USER_WORKER create 1314") {
+			t.Fatalf("expected sanitized DESKTOP_USER_WORKER diagnostic, got: %v", err)
+		}
+	})
+
+	t.Run("drops non-allowlisted stderr so secrets never leak", func(t *testing.T) {
+		t.Setenv("CLIPRELAY_AUTOMATION_FIXTURE_FAIL_STDERR", "secret-token=hunter2\n"+strings.Repeat("x", 1024)+"\n")
+		p := &probe{executable: executable, argument: "--automation-probe"}
+		defer p.close()
+		_, err := p.read(`{"op":"sync","owners":[]}`)
+		if err == nil || err.Error() != "focus unavailable" {
+			t.Fatalf("expected plain focus unavailable without raw stderr, got: %v", err)
+		}
+	})
+
+	t.Run("HTTP response stays fixed AUTOMATION_UNAVAILABLE code", func(t *testing.T) {
+		t.Setenv("CLIPRELAY_AUTOMATION_FIXTURE_FAIL_STDERR", "DESKTOP_USER_WORKER create 1314\n")
+		path := filepath.Join(t.TempDir(), "clients.json")
+		filePairing(t, path, []byte("first"))
+		p := &probe{executable: executable, argument: "--automation-probe"}
+		defer p.close()
+		control := &automationControl{clients: path, read: p.read, cleanupRead: p.readCleanup}
+		response := fileCall(control.handler(http.NotFoundHandler()), []byte("first"), "POST", "/v1/automation", `{"op":"capabilities"}`)
+		if response.Code != 503 || !strings.Contains(response.Body.String(), "AUTOMATION_UNAVAILABLE") || strings.Contains(response.Body.String(), "1314") {
+			t.Fatalf("HTTP response leaked diagnostic or changed status: HTTP %d %s", response.Code, response.Body.String())
+		}
+	})
+}

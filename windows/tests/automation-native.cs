@@ -61,7 +61,7 @@ public static class AutomationNativeTest {
         Console.WriteLine("PASS: real Windows controls, Unicode, password omission, button invocation, duplicate receipts, stale/changed targets, local stop, revocation and authorization expiry");return 0;
     }
     static int ServeFixture(){
-        using(var identity=System.Security.Principal.WindowsIdentity.GetCurrent())if(identity.IsSystem || new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))return DesktopUserProcess.RunWorker("--automation-probe");
+        if(DesktopUserProcess.ShouldRelaunchAutomation())return DesktopUserProcess.RunWorker("--automation-probe");
         Console.InputEncoding=new System.Text.UTF8Encoding(false);Console.OutputEncoding=new System.Text.UTF8Encoding(false);
         using(var form=new Form{Text="ClipRelay AI TLS fixture "+Guid.NewGuid().ToString("N"),Width=500,Height=240}){
             var input=new TextBox{Left=20,Top=20,Width=300,AccessibleName="TLS fixture input"};

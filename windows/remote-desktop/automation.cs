@@ -124,7 +124,7 @@ namespace ClipRelay.Remote {
     }
     public static class AutomationWorker {
         public static int Run(){
-            using(var identity=WindowsIdentity.GetCurrent())if(identity.IsSystem || new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+            if(DesktopUserProcess.ShouldRelaunchAutomation())
                 return DesktopUserProcess.RunWorker("--automation-probe");
             int result=0;var thread=new Thread(()=>{result=RunUi();});thread.SetApartmentState(ApartmentState.STA);thread.Start();thread.Join();return result;
         }
