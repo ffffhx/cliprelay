@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -95,24 +96,65 @@ func pairingEnabled(raw json.RawMessage) bool {
 	return false
 }
 
+type boundedStderr struct {
+	mu    sync.Mutex
+	buf   []byte
+	limit int
+}
+
+func (b *boundedStderr) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	if remain := b.limit - len(b.buf); remain > 0 {
+		if len(p) > remain {
+			b.buf = append(b.buf, p[:remain]...)
+		} else {
+			b.buf = append(b.buf, p...)
+		}
+	}
+	b.mu.Unlock()
+	return len(p), nil
+}
+
+func (b *boundedStderr) bytes() []byte {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf...)
+}
+
+var desktopUserWorkerLine = regexp.MustCompile(`\ADESKTOP_USER_WORKER [a-z-]{1,32} [0-9]{1,10}\z`)
+
+func desktopUserWorkerDiagnostic(raw []byte) string {
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if desktopUserWorkerLine.MatchString(line) {
+			return line
+		}
+	}
+	return ""
+}
+
 type probe struct {
-	mu          sync.Mutex
-	ctx         context.Context
-	closed      bool
-	executable  string
-	argument    string
-	arguments   []string
-	observeExit bool
-	noRestart   bool
-	started     bool
-	exitDone    chan struct{}
-	outputPipe  io.ReadCloser
-	stderr      io.Writer
-	cmd         *exec.Cmd
-	in          io.WriteCloser
-	out         *bufio.Reader
-	maxOutput   int
-	timeout     time.Duration
+	mu            sync.Mutex
+	ctx           context.Context
+	closed        bool
+	executable    string
+	argument      string
+	arguments     []string
+	observeExit   bool
+	noRestart     bool
+	started       bool
+	exitDone      chan struct{}
+	outputPipe    io.ReadCloser
+	stderr        io.Writer
+	stderrCapture *boundedStderr
+	cmd           *exec.Cmd
+	in            io.WriteCloser
+	out           *bufio.Reader
+	maxOutput     int
+	timeout       time.Duration
 }
 
 // Close independent workers concurrently, while retaining each owner until Wait
@@ -161,6 +203,7 @@ func (p *probe) stopLocked() {
 		}
 		p.cmd = nil
 		p.exitDone = nil
+		p.stderrCapture = nil
 		if p.outputPipe != nil {
 			p.outputPipe.Close()
 			p.outputPipe = nil
@@ -217,7 +260,13 @@ func (p *probe) readWithContext(ctx context.Context, command string) (json.RawMe
 			arguments = []string{argument}
 		}
 		cmd := exec.Command(p.executable, arguments...)
-		cmd.Stderr = p.stderr
+		var capture *boundedStderr
+		if p.stderr != nil {
+			cmd.Stderr = p.stderr
+		} else {
+			capture = &boundedStderr{limit: 512}
+			cmd.Stderr = capture
+		}
 		quietProcess(cmd)
 		in, err := cmd.StdinPipe()
 		if err != nil {
@@ -257,7 +306,7 @@ func (p *probe) readWithContext(ctx context.Context, command string) (json.RawMe
 		if p.maxOutput > 0 {
 			bufferSize = p.maxOutput + 1
 		}
-		p.cmd, p.in, p.out = cmd, in, bufio.NewReaderSize(out, bufferSize)
+		p.cmd, p.in, p.out, p.stderrCapture = cmd, in, bufio.NewReaderSize(out, bufferSize), capture
 	}
 	if err := ctx.Err(); err != nil {
 		p.stopLocked()
@@ -299,7 +348,16 @@ func (p *probe) readWithContext(ctx context.Context, command string) (json.RawMe
 			return nil, err
 		}
 		if len(b) == 0 || len(b) > limit || !json.Valid(b) {
+			capture := p.stderrCapture
+			argument := p.argument
+			if argument == "" {
+				argument = "--focus-probe"
+			}
 			p.stopLocked()
+			if diag := desktopUserWorkerDiagnostic(capture.bytes()); diag != "" {
+				log.Printf("worker %s failed: %s", argument, diag)
+				return nil, errors.New("focus unavailable: " + diag)
+			}
 			return nil, errors.New("focus unavailable")
 		}
 		return json.RawMessage(b), nil

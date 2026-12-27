@@ -93,6 +93,10 @@ func herdrFixture() {
 }
 
 func automationFixture() {
+	if message := os.Getenv("CLIPRELAY_AUTOMATION_FIXTURE_FAIL_STDERR"); message != "" {
+		_, _ = os.Stderr.WriteString(message)
+		os.Exit(2)
+	}
 	journal, err := os.OpenFile(os.Getenv("CLIPRELAY_AUTOMATION_FIXTURE_JOURNAL"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		os.Exit(3)
