@@ -164,36 +164,74 @@ namespace ClipRelay.Remote {
             Action saveSettings) {
             if (settings == null || request == null) throw new ArgumentException("Invalid silent policy request");
 
-            bool mutated = false;
+            // Validate every field on candidate values first before mutating live settings.
+            foreach (string key in request.Keys) {
+                if (key != "action" && key != "enabled" && key != "allowElevatedUser" && key != "allowedRoots" && key != "mode") {
+                    throw new ArgumentException("Unknown silentPolicy field: " + key);
+                }
+            }
+
+            bool hasEnabled = false, nextEnabled = false;
             object rawEnabled;
             if (request.TryGetValue("enabled", out rawEnabled)) {
                 if (!(rawEnabled is bool)) throw new ArgumentException("Invalid silentEnabled value");
-                settings["silentEnabled"] = (bool)rawEnabled;
-                mutated = true;
+                hasEnabled = true;
+                nextEnabled = (bool)rawEnabled;
             }
+
+            bool hasElevated = false, nextElevated = false;
             object rawElevated;
             if (request.TryGetValue("allowElevatedUser", out rawElevated)) {
                 if (!(rawElevated is bool)) throw new ArgumentException("Invalid silentAllowElevatedUser value");
-                settings["silentAllowElevatedUser"] = (bool)rawElevated;
-                mutated = true;
+                hasElevated = true;
+                nextElevated = (bool)rawElevated;
             }
+
+            bool hasRoots = false;
+            string[] nextRoots = null;
             object rawRoots;
             if (request.TryGetValue("allowedRoots", out rawRoots)) {
-                string[] parsedRoots;
-                if (!TryParseRoots(rawRoots, out parsedRoots)) throw new ArgumentException("Invalid silentAllowedRoots value");
-                settings["silentAllowedRoots"] = parsedRoots;
-                mutated = true;
+                if (!TryParseRoots(rawRoots, out nextRoots)) throw new ArgumentException("Invalid silentAllowedRoots value");
+                hasRoots = true;
             }
+
+            bool hasMode = false;
+            string nextMode = null;
             object rawMode;
             if (request.TryGetValue("mode", out rawMode)) {
                 string mode = rawMode as string;
                 if (mode != "full" && mode != "scoped") throw new ArgumentException("Invalid silentMode value");
-                settings["silentMode"] = mode;
-                mutated = true;
+                hasMode = true;
+                nextMode = mode;
             }
 
-            if (mutated && saveSettings != null) {
-                saveSettings();
+            bool mutated = hasEnabled || hasElevated || hasRoots || hasMode;
+            if (mutated) {
+                // Snapshot prior values so a save failure rolls back in-memory state cleanly.
+                string[] trackedKeys = new[] { "silentEnabled", "silentAllowElevatedUser", "silentAllowedRoots", "silentMode" };
+                var backupExists = new Dictionary<string, bool>();
+                var backupValues = new Dictionary<string, object>();
+                for (int i = 0; i < trackedKeys.Length; i++) {
+                    string k = trackedKeys[i];
+                    object prev;
+                    bool exists = settings.TryGetValue(k, out prev);
+                    backupExists[k] = exists;
+                    backupValues[k] = prev;
+                }
+                try {
+                    if (hasEnabled) settings["silentEnabled"] = nextEnabled;
+                    if (hasElevated) settings["silentAllowElevatedUser"] = nextElevated;
+                    if (hasRoots) settings["silentAllowedRoots"] = nextRoots;
+                    if (hasMode) settings["silentMode"] = nextMode;
+                    if (saveSettings != null) saveSettings();
+                } catch {
+                    for (int i = 0; i < trackedKeys.Length; i++) {
+                        string k = trackedKeys[i];
+                        if (backupExists[k]) settings[k] = backupValues[k];
+                        else settings.Remove(k);
+                    }
+                    throw;
+                }
             }
 
             SilentPolicy current = ParseFromSettingsMap(settings);

@@ -24,6 +24,7 @@ import (
 const (
 	silentProtocolVersion     = 1
 	silentMaxBodyBytes        = 3 * 1024 * 1024
+	silentExecBodyBytes       = 512 * 1024
 	silentDefaultBodyBytes    = 65536
 	silentMaxWorkerReplyBytes = 4 * 1024 * 1024
 	silentMaxConcurrentExec   = 4
@@ -789,9 +790,14 @@ func (s *silentControl) handler(next http.Handler) http.Handler {
 			return
 		}
 		opForLog = request.Op
-		reqIDForLog = request.RequestID
 
-		if request.Op != "file.write" && len(bodyBytes) > silentDefaultBodyBytes {
+		maxForOp := silentDefaultBodyBytes
+		if request.Op == "file.write" {
+			maxForOp = silentMaxBodyBytes
+		} else if request.Op == "exec" {
+			maxForOp = silentExecBodyBytes
+		}
+		if len(bodyBytes) > maxForOp {
 			fail(http.StatusRequestEntityTooLarge, "SILENT_REQUEST_TOO_LARGE")
 			return
 		}
@@ -807,6 +813,8 @@ func (s *silentControl) handler(next http.Handler) http.Handler {
 				fail(http.StatusBadRequest, "SILENT_BAD_REQUEST")
 				return
 			}
+			// Only record requestId in audit logs AFTER strict 32-hex validation.
+			reqIDForLog = request.RequestID
 			if len(trimmedParams) > 0 && trimmedParams[0] != '{' {
 				fail(http.StatusBadRequest, "SILENT_BAD_REQUEST")
 				return

@@ -127,8 +127,10 @@ test('AiServer advertises silentProtocol=1, enforces 64KiB pre-auth cap, allows 
   assert.equal(conflict.code,'SILENT_CONFLICT');
   assert.equal(conflict.result.actualSha256,'b'.repeat(64));
 
-  // Oversized non-file.write request is rejected before hitting network.
-  const tooBigExec=await cli.call({method:'silent',params:{deviceId:'paired:'+hostId,op:'exec',params:{command:'a'.repeat(70000)}}});
+  // Exec supports 256 KiB raw stdinBase64 (up to 512 KiB JSON), while > 512 KiB is rejected.
+  const largeStdinExec=await cli.call({method:'silent',params:{deviceId:'paired:'+hostId,op:'exec',params:{argv:['echo'],stdinBase64:'A'.repeat(90000)}}});
+  assert.equal(largeStdinExec.ok,true);
+  const tooBigExec=await cli.call({method:'silent',params:{deviceId:'paired:'+hostId,op:'exec',params:{stdinBase64:'a'.repeat(540000)}}});
   assert.equal(tooBigExec.ok,false);
   assert.equal(tooBigExec.code,'SILENT_REQUEST_TOO_LARGE');
 
@@ -199,6 +201,77 @@ test('requestSilent maps HTTP 404 to SILENT_HOST_UPDATE_REQUIRED, 403 SILENT_DIS
     requestSilent(host,clientTls,{op:'file.write',requestId:'e'.repeat(32),params:{path:'C:\\a',content:'x'}}),
     err=>err.code==='SILENT_CONFLICT'&&err.result?.actualSha256==='c'.repeat(64)
   );
+});
+
+test('CLI socket disconnect propagates AbortSignal through AiServer -> AiController -> real mTLS /v1/silent',async t=>{
+  if(process.platform==='win32')return;
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cr-ai-cancel-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+
+  // 1. In-memory signal propagation verification.
+  let observedSignal=null,startedResolve;
+  const started=new Promise(resolve=>{startedResolve=resolve;});
+  const hostId='c'.repeat(64);
+  const hosts=[{id:hostId,name:'WinHost',enabled:true,address:'127.0.0.1',port:48789,certificate:'fixture',routeReady:true}];
+  const mockController=new AiController({
+    getClient:()=>({paired:{store:{hosts:()=>hosts,identity:async()=>({cert:'c',key:'k'})}},network:{}}),
+    directory:{snapshot:()=>({devices:[]})},
+    requestSilent:async(_host,_identity,_body,{signal})=>{
+      observedSignal=signal;
+      startedResolve();
+      return new Promise((_resolve,reject)=>{
+        signal?.addEventListener('abort',()=>reject(Object.assign(new Error('CANCELLED'),{code:'CANCELLED'})),{once:true});
+      });
+    }
+  });
+  const mockServer=new AiServer({directory:dir,controller:mockController});
+  await mockServer.start();
+  t.after(()=>mockServer.close());
+
+  const cli=await cliConnect(mockServer.file);
+  const inflight=cli.call({method:'silent',params:{deviceId:'paired:'+hostId,op:'exec',params:{argv:['sleep','10']}}});
+  inflight.catch(()=>{});
+  await started;
+  assert.ok(observedSignal,'requestSilent must receive an AbortSignal');
+  assert.equal(observedSignal.aborted,false);
+  cli.close();
+  for(let i=0;i<50&&!observedSignal.aborted;i++)await new Promise(r=>setTimeout(r,10));
+  assert.equal(observedSignal.aborted,true,'closing CLI socket must abort in-flight silent signal immediately');
+
+  // 2. Real HTTPS mTLS remote disconnect propagation.
+  const hostTls=makeSelfSigned('cancel-host');
+  const clientTls=makeSelfSigned('cancel-client');
+  let remoteStartedResolve,remoteClosedResolve;
+  const remoteStarted=new Promise(r=>{remoteStartedResolve=r;});
+  const remoteClosed=new Promise(r=>{remoteClosedResolve=r;});
+  const httpsServer=https.createServer({key:hostTls.key,cert:hostTls.cert,requestCert:true,rejectUnauthorized:false},(req,res)=>{
+    req.resume();
+    req.on('end',()=>{
+      remoteStartedResolve();
+      res.on('close',()=>{if(!res.writableEnded)remoteClosedResolve();});
+    });
+  });
+  await new Promise(resolve=>httpsServer.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>httpsServer.close(()=>resolve())));
+
+  const realHost={id:hostId,name:'WinHost',enabled:true,address:'127.0.0.1',port:httpsServer.address().port-2,certificate:hostTls.cert,routeReady:true};
+  const realController=new AiController({
+    getClient:()=>({paired:{store:{hosts:()=>[realHost],identity:async()=>clientTls}},network:{}}),
+    directory:{snapshot:()=>({devices:[]})}
+  });
+  const realDir=path.join(dir,'real');
+  const realAi=new AiServer({directory:realDir,controller:realController});
+  await realAi.start();
+  t.after(()=>realAi.close());
+
+  const realCli=await cliConnect(realAi.file);
+  void realCli.call({method:'silent',params:{deviceId:'paired:'+hostId,op:'exec',params:{argv:['sleep','30']}}});
+  await remoteStarted;
+  realCli.close();
+  await Promise.race([
+    remoteClosed,
+    new Promise((_,reject)=>setTimeout(()=>reject(new Error('remote HTTPS request did not close after CLI disconnect')),2000))
+  ]);
 });
 
 test('packaging manifests include ai-silent.cjs for both Windows and macOS',()=>{

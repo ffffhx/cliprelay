@@ -16,7 +16,7 @@ async function request(host,identity,body,signal){
   return reply;
 }
 class AiController{
-  constructor({getClient,directory,request:send=request,requestSilent:sendSilent=requestSilent,now=Date.now}){Object.assign(this,{getClient,directory,send,sendSilent,now});this.sessions=new Map();this.connecting=false;this.pairing=false;this.closed=false;}
+  constructor({getClient,directory,request:send=request,requestSilent:sendSilent=requestSilent,now=Date.now}){Object.assign(this,{getClient,directory,send,sendSilent,now});this.sessions=new Map();this.silentAborts=new Set();this.connecting=false;this.pairing=false;this.closed=false;}
   async devices(){
     const client=this.getClient();
     const directoryDevices=this.directory?.snapshot?this.directory.snapshot().devices:[];
@@ -102,7 +102,7 @@ class AiController{
       value.pending=['AUTOMATION_BUSY','AUTOMATION_CONTROL_BUSY'].includes(error.code)?previousPending:body;error.requestId=body.requestId;throw error;
     }finally{value.busy=false;if(value.abandoned)void this.release(owner);}
   }
-  async silent(owner,params={}){return executeSilent(this,owner,params);}
+  async silent(owner,params={},options={}){return executeSilent(this,owner,params,options);}
   async disconnect(owner,session){
     const value=this.sessions.get(session);if(!value||value.owner!==owner)throw fault('AUTOMATION_SESSION_NOT_FOUND');
     if(value.busy)throw fault('AUTOMATION_BUSY');
@@ -121,6 +121,6 @@ class AiController{
     return healthy;
   }
   async release(owner){for(const session of [...this.sessions.values()])if(session.owner===owner){if(session.busy){session.abandoned=true;continue;}try{await this.disconnect(owner,session.id);}catch{this.sessions.delete(session.id);}}}
-  async close(){this.closed=true;if(this.pairing){try{this.getClient()?.network?.cancelPair?.();}catch{}}for(const owner of new Set([...this.sessions.values()].map(s=>s.owner)))await this.release(owner);}
+  async close(){this.closed=true;for(const abortController of this.silentAborts)abortController.abort();this.silentAborts.clear();if(this.pairing){try{this.getClient()?.network?.cancelPair?.();}catch{}}for(const owner of new Set([...this.sessions.values()].map(s=>s.owner)))await this.release(owner);}
 }
 module.exports={AiController,request,operations};

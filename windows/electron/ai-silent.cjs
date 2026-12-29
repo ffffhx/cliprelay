@@ -5,6 +5,7 @@ const {sameRoute}=require('./mac/routed-store.cjs');
 
 const silentOperations=new Set(['capabilities','exec','file.read','file.write','file.stat','file.list','file.hash']);
 const MAX_SILENT_WRITE_JSON_BYTES=Math.floor(3.5*1024*1024);
+const MAX_SILENT_EXEC_JSON_BYTES=512*1024;
 const MAX_SILENT_DEFAULT_JSON_BYTES=65536;
 const MAX_SILENT_REPLY_BYTES=4*1024*1024;
 const MAX_SILENT_TIMEOUT_MS=135000;
@@ -85,8 +86,8 @@ function resolveSilentHost(controller,owner,{deviceId,session}){
   return host;
 }
 
-async function executeSilent(controller,owner,requestParams={}){
-  if(controller.closed)throw fault('CANCELLED');
+async function executeSilent(controller,owner,requestParams={},options={}){
+  if(controller.closed||options?.signal?.aborted)throw fault('CANCELLED');
   if(!requestParams||typeof requestParams!=='object'||Array.isArray(requestParams)){
     throw fault('SILENT_BAD_REQUEST');
   }
@@ -104,7 +105,9 @@ async function executeSilent(controller,owner,requestParams={}){
   }
 
   const serializedParams=JSON.stringify(bodyParams);
-  const maxBytes=op==='file.write'?MAX_SILENT_WRITE_JSON_BYTES:MAX_SILENT_DEFAULT_JSON_BYTES;
+  const maxBytes=op==='file.write'
+    ?MAX_SILENT_WRITE_JSON_BYTES
+    :(op==='exec'?MAX_SILENT_EXEC_JSON_BYTES:MAX_SILENT_DEFAULT_JSON_BYTES);
   if(Buffer.byteLength(serializedParams)>maxBytes){
     throw fault('SILENT_REQUEST_TOO_LARGE');
   }
@@ -112,12 +115,21 @@ async function executeSilent(controller,owner,requestParams={}){
   // Resolve host without creating or locking any desktop automation lease.
   const host=resolveSilentHost(controller,owner,{deviceId,session});
   const identity=await controller.getClient().paired.store.identity();
+  if(controller.closed||options?.signal?.aborted)throw fault('CANCELLED');
   const resolvedRequestId=op==='capabilities'?undefined:(requestId||randomId());
   const body=op==='capabilities'?{op}:{op,requestId:resolvedRequestId,params:bodyParams};
 
+  const linkedAbort=new AbortController();
+  const onCallerAbort=()=>linkedAbort.abort();
+  if(options?.signal){
+    if(options.signal.aborted)linkedAbort.abort();
+    else options.signal.addEventListener('abort',onCallerAbort,{once:true});
+  }
+  controller.silentAborts?.add(linkedAbort);
+
   const send=controller.sendSilent||requestSilent;
   try{
-    const reply=await send(host,identity,body,{timeoutMs});
+    const reply=await send(host,identity,body,{signal:linkedAbort.signal,timeoutMs});
     return {
       ...(resolvedRequestId?{requestId:resolvedRequestId}:{}),
       protocol:reply.protocol,
@@ -127,6 +139,9 @@ async function executeSilent(controller,owner,requestParams={}){
   }catch(error){
     if(resolvedRequestId&&!error.requestId)error.requestId=resolvedRequestId;
     throw error;
+  }finally{
+    options?.signal?.removeEventListener?.('abort',onCallerAbort);
+    controller.silentAborts?.delete(linkedAbort);
   }
 }
 
@@ -136,5 +151,6 @@ module.exports={
   executeSilent,
   computeSilentTimeoutMs,
   MAX_SILENT_WRITE_JSON_BYTES,
+  MAX_SILENT_EXEC_JSON_BYTES,
   MAX_SILENT_DEFAULT_JSON_BYTES
 };

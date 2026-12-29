@@ -70,11 +70,11 @@ class AiServer{
     this.leaseTimer=setInterval(()=>{void this.cli.maintain().catch(()=>{});},5000);this.leaseTimer.unref();
   }
   accept(socket){
-    let owner=crypto.randomBytes(16).toString('hex'),authenticated=false,buffer='',running=false,closing=false,cliMode=false,lease;
+    let owner=crypto.randomBytes(16).toString('hex'),authenticated=false,buffer='',running=false,closing=false,cliMode=false,lease,activeAbort=null;
     socket.setEncoding('utf8');this.connections.add(socket);
     const timer=setInterval(()=>{if(authenticated&&!cliMode&&!running&&!closing)void this.controller.heartbeat(owner);},20000);timer.unref();
     const release=()=>{if(!lease||this.cli.entries.get(lease.session)!==lease)void this.controller.release(owner);};
-    const stop=()=>{closing=true;clearInterval(timer);this.connections.delete(socket);release();};
+    const stop=()=>{closing=true;activeAbort?.abort();activeAbort=null;clearInterval(timer);this.connections.delete(socket);release();};
     socket.on('error',()=>{});socket.on('close',stop);
     socket.on('data',chunk=>{
       buffer+=chunk;if(Buffer.byteLength(buffer)>(authenticated?4*1024*1024:65536)){socket.destroy();return;}
@@ -99,7 +99,11 @@ class AiServer{
             if(typeof this.controller.silent!=='function')throw fault('SILENT_UNAVAILABLE');
             const params=message.params||{};
             if(cliMode&&lease&&params.session!==undefined&&params.session!==lease.session)throw fault('AUTOMATION_SESSION_NOT_FOUND');
-            return this.controller.silent(owner,params);
+            const abortController=new AbortController();
+            activeAbort=abortController;
+            if(closing)abortController.abort();
+            try{return await this.controller.silent(owner,params,{signal:abortController.signal});}
+            finally{if(activeAbort===abortController)activeAbort=null;}
           }
           if(message.method==='pair'){
             if(lease)throw fault('AUTOMATION_BAD_REQUEST');

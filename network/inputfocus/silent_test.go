@@ -151,10 +151,24 @@ func TestSilentValidationLimitsConflictsAndSecretSafeAudit(t *testing.T) {
 		}
 	}
 
-	// Non-file.write body > 64 KiB rejected with 413.
-	bigExec := fmt.Sprintf(`{"op":"exec","requestId":"%s","params":{"command":"%s"}}`, strings.Repeat("2", 32), strings.Repeat("x", 70000))
-	if res := fileCall(h, []byte("alice"), "POST", "/v1/silent", bigExec); res.Code != 413 || !strings.Contains(res.Body.String(), "SILENT_REQUEST_TOO_LARGE") {
-		t.Fatalf("expected 413 for oversized exec, got %d %s", res.Code, res.Body.String())
+	// Unvalidated/malformed requestId must NEVER leak into audit logs (Minor #8).
+	badReqIDBody := `{"op":"exec","requestId":"BAD_REQ_SECRET\ninjected=1","params":{"argv":["echo"]}}`
+	if res := fileCall(h, []byte("alice"), "POST", "/v1/silent", badReqIDBody); res.Code != 400 {
+		t.Fatalf("malformed requestId returned %d %s", res.Code, res.Body.String())
+	}
+
+	// Exec supports 256 KiB raw stdinBase64 (up to 512 KiB JSON envelope), while > 512 KiB is rejected (Minor #9).
+	validLargeStdin := fmt.Sprintf(`{"op":"exec","requestId":"%s","params":{"argv":["echo"],"stdinBase64":"%s"}}`, strings.Repeat("6", 32), strings.Repeat("A", 90000))
+	if res := fileCall(h, []byte("alice"), "POST", "/v1/silent", validLargeStdin); res.Code != 200 {
+		t.Fatalf("exec with 90KB stdinBase64 should succeed within 512KiB cap, got %d %s", res.Code, res.Body.String())
+	}
+	tooBigExec := fmt.Sprintf(`{"op":"exec","requestId":"%s","params":{"stdinBase64":"%s"}}`, strings.Repeat("2", 32), strings.Repeat("x", 540000))
+	if res := fileCall(h, []byte("alice"), "POST", "/v1/silent", tooBigExec); res.Code != 413 || !strings.Contains(res.Body.String(), "SILENT_REQUEST_TOO_LARGE") {
+		t.Fatalf("expected 413 for >512KiB exec, got %d %s", res.Code, res.Body.String())
+	}
+	tooBigRead := fmt.Sprintf(`{"op":"file.read","requestId":"%s","params":{"path":"%s"}}`, strings.Repeat("7", 32), strings.Repeat("a", 70000))
+	if res := fileCall(h, []byte("alice"), "POST", "/v1/silent", tooBigRead); res.Code != 413 || !strings.Contains(res.Body.String(), "SILENT_REQUEST_TOO_LARGE") {
+		t.Fatalf("expected 413 for >64KiB file.read, got %d %s", res.Code, res.Body.String())
 	}
 
 	// SILENT_CONFLICT preserves actualSha256 in 409 response.
@@ -179,8 +193,8 @@ func TestSilentValidationLimitsConflictsAndSecretSafeAudit(t *testing.T) {
 	logsMu.Lock()
 	joined := strings.Join(logs, "\n")
 	logsMu.Unlock()
-	if strings.Contains(joined, secretToken) || strings.Contains(joined, "C:\\secret") {
-		t.Fatalf("audit logs leaked secret or raw path: %s", joined)
+	if strings.Contains(joined, secretToken) || strings.Contains(joined, "C:\\secret") || strings.Contains(joined, "BAD_REQ_SECRET") || strings.Contains(joined, "injected=1") {
+		t.Fatalf("audit logs leaked secret, raw path, or unvalidated requestId: %s", joined)
 	}
 	if !strings.Contains(joined, "channel=silent") || !strings.Contains(joined, "op=exec") || !strings.Contains(joined, "op=file.write") {
 		t.Fatalf("audit logs missing expected allowlisted fields: %s", joined)
@@ -371,6 +385,39 @@ func TestSilentOverRealMTLSServiceExceedsThreeSecondTimeoutAndRevokesMidFlight(t
 	}
 	if b, err := os.ReadFile(cancelFile); err != nil || string(b) != "cancelled" {
 		t.Fatal("worker did not receive cancel frame on mid-flight revocation")
+	}
+
+	// 4. Re-pair and verify HTTP client disconnect mid-flight propagates cancel frame to worker (P1 #5 end-to-end).
+	filePairing(t, filepath.Join(directory, "clients.json"), cert.Certificate[0])
+	readyFile2 := filepath.Join(directory, "disconnect-ready")
+	cancelFile2 := filepath.Join(directory, "disconnect-cancel")
+	discReqCtx, discCancel := context.WithCancel(context.Background())
+	reqBody := fmt.Sprintf(`{"op":"exec","requestId":"%032x","params":{"delayMs":15000,"readyFile":%q,"cancelFile":%q}}`, 503, readyFile2, cancelFile2)
+	httpReq, err := http.NewRequestWithContext(discReqCtx, http.MethodPost, url, strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	doneReq := make(chan struct{})
+	go func() {
+		defer close(doneReq)
+		r, err := client.Do(httpReq)
+		if err == nil {
+			r.Body.Close()
+		}
+	}()
+	probeOwnerReady(t, readyFile2)
+	discCancel()
+	<-doneReq
+	deadline2 := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline2) {
+		if b, err := os.ReadFile(cancelFile2); err == nil && string(b) == "cancelled" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b, err := os.ReadFile(cancelFile2); err != nil || string(b) != "cancelled" {
+		t.Fatal("worker did not receive cancel frame after HTTP client disconnect")
 	}
 
 	cancel()

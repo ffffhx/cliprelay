@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 namespace ClipRelay.Remote {
@@ -35,12 +36,64 @@ namespace ClipRelay.Remote {
 
         readonly string[] blockedRoots;
         readonly string userHome;
+        readonly object pathLocksGate = new object();
+        readonly Dictionary<string, PathLockEntry> pathLocks = new Dictionary<string, PathLockEntry>(StringComparer.OrdinalIgnoreCase);
+
+        // Internal test hook invoked after temp file flush and before commit lock/replace.
+        internal Action BeforeCommitHook;
+
+        sealed class PathLockEntry {
+            public readonly object Gate = new object();
+            public int RefCount;
+        }
+
+        const uint FILE_READ_ATTRIBUTES = 0x0080;
+        const uint FILE_SHARE_ALL = 0x00000007;
+        const uint OPEN_EXISTING = 3;
+        const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool MoveFileExW(string existingFileName, string newFileName, uint flags);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint size, uint flags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(
+            string fileName,
+            uint desiredAccess,
+            uint shareMode,
+            IntPtr securityAttributes,
+            uint creationDisposition,
+            uint flagsAndAttributes,
+            IntPtr templateFile);
+
+        PathLockEntry AcquirePathLock(string canonicalPath) {
+            lock (pathLocksGate) {
+                PathLockEntry entry;
+                if (!pathLocks.TryGetValue(canonicalPath, out entry)) {
+                    entry = new PathLockEntry();
+                    pathLocks[canonicalPath] = entry;
+                }
+                entry.RefCount++;
+                return entry;
+            }
+        }
+
+        void ReleasePathLock(string canonicalPath, PathLockEntry entry) {
+            lock (pathLocksGate) {
+                entry.RefCount--;
+                if (entry.RefCount <= 0) {
+                    pathLocks.Remove(canonicalPath);
+                }
+            }
+        }
+
+        static void ThrowIfCancelled(CancellationToken cancellation) {
+            if (cancellation.IsCancellationRequested) {
+                throw new SilentFault("SILENT_OUTCOME_UNKNOWN");
+            }
+        }
 
         public SilentFiles(string[] extraBlockedRoots = null, string homeDirectory = null) {
             userHome = !String.IsNullOrEmpty(homeDirectory)
@@ -89,11 +142,12 @@ namespace ClipRelay.Remote {
             using (var sha = SHA256.Create()) return HexLower(sha.ComputeHash(bytes));
         }
 
-        static string HashStream(Stream stream) {
+        static string HashStream(Stream stream, CancellationToken cancellation) {
             using (var sha = SHA256.Create()) {
                 byte[] buffer = new byte[65536];
                 int read;
                 while ((read = stream.Read(buffer, 0, buffer.Length)) > 0) {
+                    ThrowIfCancelled(cancellation);
                     sha.TransformBlock(buffer, 0, read, null, 0);
                 }
                 sha.TransformFinalBlock(new byte[0], 0, 0);
@@ -101,9 +155,9 @@ namespace ClipRelay.Remote {
             }
         }
 
-        static string HashFilePath(string fullPath) {
+        static string HashFilePath(string fullPath, CancellationToken cancellation) {
             using (var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
-                return HashStream(stream);
+                return HashStream(stream, cancellation);
             }
         }
 
@@ -292,7 +346,8 @@ namespace ClipRelay.Remote {
             throw new SilentFault("SILENT_BAD_REQUEST");
         }
 
-        public object Read(Dictionary<string, object> p, SilentPolicy policy) {
+        public object Read(Dictionary<string, object> p, SilentPolicy policy, CancellationToken cancellation = default(CancellationToken)) {
+            ThrowIfCancelled(cancellation);
             string rawPath = RequireString(p, "path");
             long offset = OptionalLong(p, "offset", 0);
             long maxBytesLong = OptionalLong(p, "maxBytes", DefaultReadBytes);
@@ -352,7 +407,7 @@ namespace ClipRelay.Remote {
                     sha256Scope = "file";
                 } else if (size <= MaxReadBytes) {
                     stream.Seek(0, SeekOrigin.Begin);
-                    sha256 = HashStream(stream);
+                    sha256 = HashStream(stream, cancellation);
                     sha256Scope = "file";
                 } else {
                     sha256 = HashBytes(buffer);
@@ -374,7 +429,8 @@ namespace ClipRelay.Remote {
             }
         }
 
-        public object Write(Dictionary<string, object> p, SilentPolicy policy) {
+        public object Write(Dictionary<string, object> p, SilentPolicy policy, CancellationToken cancellation = default(CancellationToken)) {
+            ThrowIfCancelled(cancellation);
             string rawPath = RequireString(p, "path");
             string content = RequireString(p, "content");
             string encoding = OptionalString(p, "encoding", "utf8");
@@ -424,68 +480,79 @@ namespace ClipRelay.Remote {
             }
             RejectReparsePoints(parent, true);
 
-            bool existed = File.Exists(full);
-            if (existed && IsReparse(full)) throw new SilentFault("SILENT_LINK_NOT_ALLOWED");
-            if (createOnly && existed) throw new SilentFault("SILENT_FILE_EXISTS");
-
-            string previousSha256 = null;
-            if (existed) {
-                previousSha256 = HashFilePath(full);
-            }
-            if (baseSha256 != null) {
-                if (!existed || !String.Equals(previousSha256, baseSha256, StringComparison.Ordinal)) {
-                    throw new SilentFault("SILENT_CONFLICT", previousSha256 ?? "");
-                }
-            }
-
             string newSha256 = HashBytes(data);
             string tempPath = Path.Combine(parent, TempPrefix + Guid.NewGuid().ToString("N") + ".tmp");
+            PathLockEntry pathLock = AcquirePathLock(full);
             try {
+                ThrowIfCancelled(cancellation);
                 using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
                     if (data.Length > 0) stream.Write(data, 0, data.Length);
                     stream.Flush(true);
                 }
 
-                // Re-verify parent & target reparse status right before atomic replace.
-                RejectReparsePoints(parent, true);
-                if (File.Exists(full) && IsReparse(full)) throw new SilentFault("SILENT_LINK_NOT_ALLOWED");
+                if (BeforeCommitHook != null) BeforeCommitHook();
+                ThrowIfCancelled(cancellation);
 
-                if (createOnly) {
-                    if (!MoveFileExW(tempPath, full, 0)) {
-                        int err = Marshal.GetLastWin32Error();
-                        if (err == 80 || err == 183) throw new SilentFault("SILENT_FILE_EXISTS");
-                        if (err == 5) throw new SilentFault("SILENT_ACCESS_DENIED");
-                        throw new IOException("MoveFileExW failed: " + err);
+                // Serialize check-and-commit per canonical path so concurrent baseSha256
+                // writes cannot silently clobber each other, and cancellation aborts cleanly.
+                lock (pathLock.Gate) {
+                    ThrowIfCancelled(cancellation);
+                    if (Directory.Exists(full)) throw new SilentFault("SILENT_IS_DIRECTORY");
+                    RejectReparsePoints(parent, true);
+                    bool existed = File.Exists(full);
+                    if (existed && IsReparse(full)) throw new SilentFault("SILENT_LINK_NOT_ALLOWED");
+                    if (createOnly && existed) throw new SilentFault("SILENT_FILE_EXISTS");
+
+                    string previousSha256 = null;
+                    if (existed) {
+                        previousSha256 = HashFilePath(full, cancellation);
                     }
-                } else if (File.Exists(full)) {
-                    File.Replace(tempPath, full, null);
-                } else {
-                    if (!MoveFileExW(tempPath, full, 0)) {
-                        int err = Marshal.GetLastWin32Error();
-                        if (err == 80 || err == 183) {
-                            if (baseSha256 != null) {
-                                string actual = File.Exists(full) ? HashFilePath(full) : "";
-                                throw new SilentFault("SILENT_CONFLICT", actual);
-                            }
-                            File.Replace(tempPath, full, null);
-                        } else if (err == 5) {
-                            throw new SilentFault("SILENT_ACCESS_DENIED");
-                        } else {
-                            throw new IOException("MoveFileExW failed: " + err);
+                    if (baseSha256 != null) {
+                        if (!existed || !String.Equals(previousSha256, baseSha256, StringComparison.Ordinal)) {
+                            throw new SilentFault("SILENT_CONFLICT", previousSha256 ?? "");
                         }
                     }
-                }
 
-                long mtimeMs = ToUnixMs(File.GetLastWriteTimeUtc(full));
-                return new {
-                    path = full,
-                    bytesWritten = data.Length,
-                    sha256 = newSha256,
-                    previousSha256 = previousSha256,
-                    created = !existed,
-                    mtimeMs = mtimeMs
-                };
+                    ThrowIfCancelled(cancellation);
+
+                    if (createOnly) {
+                        if (!MoveFileExW(tempPath, full, 0)) {
+                            int err = Marshal.GetLastWin32Error();
+                            if (err == 80 || err == 183) throw new SilentFault("SILENT_FILE_EXISTS");
+                            if (err == 5) throw new SilentFault("SILENT_ACCESS_DENIED");
+                            throw new IOException("MoveFileExW failed: " + err);
+                        }
+                    } else if (existed) {
+                        File.Replace(tempPath, full, null);
+                    } else {
+                        if (!MoveFileExW(tempPath, full, 0)) {
+                            int err = Marshal.GetLastWin32Error();
+                            if (err == 80 || err == 183) {
+                                if (baseSha256 != null) {
+                                    string actual = File.Exists(full) ? HashFilePath(full, cancellation) : "";
+                                    throw new SilentFault("SILENT_CONFLICT", actual);
+                                }
+                                File.Replace(tempPath, full, null);
+                            } else if (err == 5) {
+                                throw new SilentFault("SILENT_ACCESS_DENIED");
+                            } else {
+                                throw new IOException("MoveFileExW failed: " + err);
+                            }
+                        }
+                    }
+
+                    long mtimeMs = ToUnixMs(File.GetLastWriteTimeUtc(full));
+                    return new {
+                        path = full,
+                        bytesWritten = data.Length,
+                        sha256 = newSha256,
+                        previousSha256 = previousSha256,
+                        created = !existed,
+                        mtimeMs = mtimeMs
+                    };
+                }
             } finally {
+                ReleasePathLock(full, pathLock);
                 try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
             }
         }
@@ -510,7 +577,8 @@ namespace ClipRelay.Remote {
             }
         }
 
-        public object Stat(Dictionary<string, object> p, SilentPolicy policy) {
+        public object Stat(Dictionary<string, object> p, SilentPolicy policy, CancellationToken cancellation = default(CancellationToken)) {
+            ThrowIfCancelled(cancellation);
             string rawPath = RequireString(p, "path");
             bool followSymlinks = OptionalBool(p, "followSymlinks", false);
             string full = ValidateAndResolvePath(rawPath, policy, true, !followSymlinks);
@@ -525,6 +593,19 @@ namespace ClipRelay.Remote {
                     @readonly = false,
                     isReparsePoint = false
                 };
+            }
+
+            if (followSymlinks) {
+                using (SafeFileHandle handle = CreateFileW(full, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero)) {
+                    if (handle == null || handle.IsInvalid) {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err == 2 || err == 3) throw new SilentFault("SILENT_NOT_FOUND");
+                        throw new SilentFault("SILENT_ACCESS_DENIED");
+                    }
+                    string finalPath = GetFinalPath(handle);
+                    if (String.IsNullOrEmpty(finalPath)) throw new SilentFault("SILENT_PATH_DENIED");
+                    CheckPolicyBounds(finalPath, policy);
+                }
             }
 
             FileAttributes attrs = File.GetAttributes(full);
@@ -559,7 +640,8 @@ namespace ClipRelay.Remote {
             };
         }
 
-        public object List(Dictionary<string, object> p, SilentPolicy policy) {
+        public object List(Dictionary<string, object> p, SilentPolicy policy, CancellationToken cancellation = default(CancellationToken)) {
+            ThrowIfCancelled(cancellation);
             string rawPath = RequireString(p, "path");
             string cursor = OptionalString(p, "cursor", "");
             long limitLong = OptionalLong(p, "limit", DefaultListLimit);
@@ -639,7 +721,8 @@ namespace ClipRelay.Remote {
             };
         }
 
-        public object Hash(Dictionary<string, object> p, SilentPolicy policy) {
+        public object Hash(Dictionary<string, object> p, SilentPolicy policy, CancellationToken cancellation = default(CancellationToken)) {
+            ThrowIfCancelled(cancellation);
             string rawPath = RequireString(p, "path");
             string algorithm = OptionalString(p, "algorithm", "sha256");
             bool followSymlinks = OptionalBool(p, "followSymlinks", false);
@@ -657,7 +740,7 @@ namespace ClipRelay.Remote {
                 }
                 long size = stream.Length;
                 if (size > MaxHashBytes) throw new SilentFault("SILENT_FILE_TOO_LARGE");
-                string sha = HashStream(stream);
+                string sha = HashStream(stream, cancellation);
                 long mtimeMs = ToUnixMs(File.GetLastWriteTimeUtc(full));
                 return new {
                     path = full,

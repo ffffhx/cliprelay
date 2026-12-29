@@ -39,6 +39,8 @@ namespace ClipRelay.Remote {
             "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"
         };
 
+        static readonly object SpawnGate = new object();
+
         readonly SilentFiles files;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -372,21 +374,6 @@ namespace ClipRelay.Remote {
 
             var sw = Stopwatch.StartNew();
             try {
-                var sa = new SecurityAttributes {
-                    length = Marshal.SizeOf(typeof(SecurityAttributes)),
-                    securityDescriptor = IntPtr.Zero,
-                    inheritHandle = true
-                };
-                if (!CreatePipe(out stdinRead, out stdinWrite, ref sa, 0) ||
-                    !CreatePipe(out stdoutRead, out stdoutWrite, ref sa, 0) ||
-                    !CreatePipe(out stderrRead, out stderrWrite, ref sa, 0)) {
-                    throw new SilentFault("SILENT_UNAVAILABLE");
-                }
-                // Parent ends must NOT be inherited by child.
-                SetHandleInformation(stdinWrite, HANDLE_FLAG_INHERIT, 0);
-                SetHandleInformation(stdoutRead, HANDLE_FLAG_INHERIT, 0);
-                SetHandleInformation(stderrRead, HANDLE_FLAG_INHERIT, 0);
-
                 job = CreateJobObjectW(IntPtr.Zero, null);
                 if (job == IntPtr.Zero) throw new SilentFault("SILENT_UNAVAILABLE");
                 var limits = new ExtendedLimit();
@@ -396,36 +383,58 @@ namespace ClipRelay.Remote {
                 }
 
                 envPtr = AllocUnicodeEnvBlock(env);
-                var si = new StartupInfo {
-                    cb = Marshal.SizeOf(typeof(StartupInfo)),
-                    flags = (int)STARTF_USESTDHANDLES,
-                    stdin = stdinRead,
-                    stdout = stdoutWrite,
-                    stderr = stderrWrite
-                };
 
-                bool created = CreateProcessW(
-                    appName,
-                    new StringBuilder(cmdLine),
-                    IntPtr.Zero,
-                    IntPtr.Zero,
-                    true,
-                    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-                    envPtr,
-                    cwd,
-                    ref si,
-                    out pi);
-                if (!created) {
-                    int winErr = Marshal.GetLastWin32Error();
-                    if (winErr == 2 || winErr == 3) throw new SilentFault("SILENT_NOT_FOUND");
-                    if (winErr == 5) throw new SilentFault("SILENT_ACCESS_DENIED");
-                    throw new SilentFault("SILENT_BAD_REQUEST");
+                // Serialize only inheritable-pipe creation + CreateProcessW + closing child ends
+                // so concurrent commands can NEVER cross-inherit each other's pipe write handles.
+                lock (SpawnGate) {
+                    try {
+                        var sa = new SecurityAttributes {
+                            length = Marshal.SizeOf(typeof(SecurityAttributes)),
+                            securityDescriptor = IntPtr.Zero,
+                            inheritHandle = true
+                        };
+                        if (!CreatePipe(out stdinRead, out stdinWrite, ref sa, 0) ||
+                            !CreatePipe(out stdoutRead, out stdoutWrite, ref sa, 0) ||
+                            !CreatePipe(out stderrRead, out stderrWrite, ref sa, 0)) {
+                            throw new SilentFault("SILENT_UNAVAILABLE");
+                        }
+                        // Parent ends must NOT be inherited by child.
+                        SetHandleInformation(stdinWrite, HANDLE_FLAG_INHERIT, 0);
+                        SetHandleInformation(stdoutRead, HANDLE_FLAG_INHERIT, 0);
+                        SetHandleInformation(stderrRead, HANDLE_FLAG_INHERIT, 0);
+
+                        var si = new StartupInfo {
+                            cb = Marshal.SizeOf(typeof(StartupInfo)),
+                            flags = (int)STARTF_USESTDHANDLES,
+                            stdin = stdinRead,
+                            stdout = stdoutWrite,
+                            stderr = stderrWrite
+                        };
+
+                        bool created = CreateProcessW(
+                            appName,
+                            new StringBuilder(cmdLine),
+                            IntPtr.Zero,
+                            IntPtr.Zero,
+                            true,
+                            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                            envPtr,
+                            cwd,
+                            ref si,
+                            out pi);
+                        if (!created) {
+                            int winErr = Marshal.GetLastWin32Error();
+                            if (winErr == 2 || winErr == 3) throw new SilentFault("SILENT_NOT_FOUND");
+                            if (winErr == 5) throw new SilentFault("SILENT_ACCESS_DENIED");
+                            throw new SilentFault("SILENT_BAD_REQUEST");
+                        }
+                    } finally {
+                        // Always close child-side inheritable ends BEFORE releasing SpawnGate.
+                        if (stdinRead != IntPtr.Zero) { CloseHandle(stdinRead); stdinRead = IntPtr.Zero; }
+                        if (stdoutWrite != IntPtr.Zero) { CloseHandle(stdoutWrite); stdoutWrite = IntPtr.Zero; }
+                        if (stderrWrite != IntPtr.Zero) { CloseHandle(stderrWrite); stderrWrite = IntPtr.Zero; }
+                    }
                 }
-
-                // Close child-side pipe handles in parent immediately so EOF propagates cleanly.
-                CloseHandle(stdinRead); stdinRead = IntPtr.Zero;
-                CloseHandle(stdoutWrite); stdoutWrite = IntPtr.Zero;
-                CloseHandle(stderrWrite); stderrWrite = IntPtr.Zero;
 
                 if (!AssignProcessToJobObject(job, pi.process) || ResumeThread(pi.thread) == UInt32.MaxValue) {
                     TerminateProcess(pi.process, 1);
@@ -487,10 +496,15 @@ namespace ClipRelay.Remote {
                 // Close job handle to ensure every child/grandchild in the job is gone.
                 CloseHandle(job); job = IntPtr.Zero;
 
-                Task.WaitAll(new Task[] { stdinTask, outTask, errTask }, 3000);
+                bool pipesDrained = Task.WaitAll(new Task[] { outTask, errTask }, 5000);
+                Task.WaitAll(new Task[] { stdinTask }, 1000);
                 sw.Stop();
 
                 if (cancelled) throw new SilentFault("SILENT_OUTCOME_UNKNOWN");
+                // Never silently return exitCode=0 with fabricated empty output if pipe EOF was lost.
+                if (!timedOut && (!pipesDrained || !outTask.IsCompleted || !errTask.IsCompleted)) {
+                    throw new SilentFault("SILENT_OUTCOME_UNKNOWN");
+                }
 
                 BoundedDrainResult outRes = outTask.IsCompleted ? outTask.Result : new BoundedDrainResult { Data = new byte[0] };
                 BoundedDrainResult errRes = errTask.IsCompleted ? errTask.Result : new BoundedDrainResult { Data = new byte[0] };

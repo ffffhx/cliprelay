@@ -22,6 +22,7 @@ namespace ClipRelay.Remote {
 
         readonly string instance = Guid.NewGuid().ToString("N");
         readonly string elevation;
+        readonly bool isElevated;
         readonly SilentFiles files;
         readonly SilentExec exec;
         readonly Action<string> writeLine;
@@ -42,10 +43,15 @@ namespace ClipRelay.Remote {
         }
 
         public SilentDispatcher(string elevationLevel, Action<string> outputLine, SilentFiles fileOps = null) {
-            elevation = elevationLevel == "elevated-user" ? "elevated-user" : "standard-user";
+            isElevated = elevationLevel == "elevated-user";
+            elevation = isElevated ? "elevated-user" : "standard-user";
             writeLine = outputLine;
             files = fileOps ?? new SilentFiles();
             exec = new SilentExec(files);
+        }
+
+        bool IsElevationBlocked(SilentPolicy p) {
+            return isElevated && (p == null || !p.AllowElevatedUser);
         }
 
         static JavaScriptSerializer Json() {
@@ -106,10 +112,11 @@ namespace ClipRelay.Remote {
             lock (stateGate) {
                 owners = nextOwners;
                 policy = nextPolicy;
+                bool elevationBlocked = IsElevationBlocked(nextPolicy);
                 foreach (var pair in activeCalls) {
                     bool ownerAllowed = nextOwners.Contains(pair.Value.Owner);
                     bool opAllowed = nextPolicy.Enabled || pair.Value.Op == "capabilities";
-                    if (!ownerAllowed || !opAllowed) {
+                    if (!ownerAllowed || !opAllowed || elevationBlocked) {
                         toCancel.Add(pair.Value.Cts);
                     }
                 }
@@ -169,6 +176,10 @@ namespace ClipRelay.Remote {
                     EmitError(id, "SILENT_DISABLED");
                     return;
                 }
+                if (IsElevationBlocked(currentPolicy)) {
+                    EmitError(id, "SILENT_ELEVATED_USER_BLOCKED");
+                    return;
+                }
                 if (activeCalls.ContainsKey(id)) {
                     EmitError(id, "SILENT_BAD_REQUEST");
                     return;
@@ -207,17 +218,31 @@ namespace ClipRelay.Remote {
                 } else if (op == "exec") {
                     result = exec.Run(p, currentPolicy, cts.Token);
                 } else if (op == "file.read") {
-                    result = files.Read(p, currentPolicy);
+                    result = files.Read(p, currentPolicy, cts.Token);
                 } else if (op == "file.write") {
-                    result = files.Write(p, currentPolicy);
+                    result = files.Write(p, currentPolicy, cts.Token);
                 } else if (op == "file.stat") {
-                    result = files.Stat(p, currentPolicy);
+                    result = files.Stat(p, currentPolicy, cts.Token);
                 } else if (op == "file.list") {
-                    result = files.List(p, currentPolicy);
+                    result = files.List(p, currentPolicy, cts.Token);
                 } else if (op == "file.hash") {
-                    result = files.Hash(p, currentPolicy);
+                    result = files.Hash(p, currentPolicy, cts.Token);
                 } else {
                     throw new SilentFault("SILENT_BAD_REQUEST");
+                }
+                string blockedCode = null;
+                lock (stateGate) {
+                    if (!owners.Contains(owner)) blockedCode = "SILENT_UNPAIRED";
+                    else if (op != "capabilities" && !policy.Enabled) blockedCode = "SILENT_DISABLED";
+                    else if (IsElevationBlocked(policy)) blockedCode = "SILENT_ELEVATED_USER_BLOCKED";
+                }
+                if (blockedCode != null) {
+                    EmitError(id, blockedCode);
+                    return;
+                }
+                if (cts.IsCancellationRequested) {
+                    EmitError(id, "SILENT_OUTCOME_UNKNOWN");
+                    return;
                 }
                 Emit(new { kind = "res", id = id, ok = true, code = "", instance = instance, result = result });
             } catch (SilentFault f) {

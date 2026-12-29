@@ -52,8 +52,37 @@ public static class SilentWorkerTests {
         File.WriteAllText(path, "{\"silentEnabled\":\"true\"}", new UTF8Encoding(false));
         Check(!SilentPolicyStore.LoadFromServiceJson(path).Enabled, "string silentEnabled must fail closed");
 
-        var settings = new Dictionary<string, object> { { "enabled", true } };
+        var settings = new Dictionary<string, object> { { "enabled", true }, { "silentEnabled", false } };
         int saves = 0;
+
+        // P1 #2: Invalid policy update MUST NOT mutate in-memory settings before validation fails.
+        bool invalidThrew = false;
+        try {
+            SilentPolicyStore.HandlePipeRequest(settings, new Dictionary<string, object> {
+                { "action", "silentPolicy" },
+                { "enabled", true },
+                { "mode", "invalid-mode" }
+            }, delegate { saves++; });
+        } catch (ArgumentException) {
+            invalidThrew = true;
+        }
+        Check(invalidThrew && saves == 0 && (bool)settings["silentEnabled"] == false && !settings.ContainsKey("silentMode"),
+            "invalid policy update must not mutate live in-memory settings");
+
+        // P1 #2: Save failure MUST roll back in-memory settings.
+        bool saveFailedThrew = false;
+        try {
+            SilentPolicyStore.HandlePipeRequest(settings, new Dictionary<string, object> {
+                { "action", "silentPolicy" },
+                { "enabled", true },
+                { "mode", "full" }
+            }, delegate { throw new IOException("simulated disk failure"); });
+        } catch (IOException) {
+            saveFailedThrew = true;
+        }
+        Check(saveFailedThrew && (bool)settings["silentEnabled"] == false && !settings.ContainsKey("silentMode"),
+            "save failure must roll back in-memory settings");
+
         var res = AsMap(SilentPolicyStore.HandlePipeRequest(settings, new Dictionary<string, object> {
             { "action", "silentPolicy" },
             { "enabled", true },
@@ -148,7 +177,7 @@ public static class SilentWorkerTests {
         var ls = AsMap(files.List(new Dictionary<string, object> { { "path", Path.GetDirectoryName(target) } }, scopedPolicy));
         Check(((object[])ls["entries"]).Length == 1, "file.list matches");
 
-        // NTFS junction escape defense.
+        // NTFS junction escape defense (including file.stat with followSymlinks=true — Minor #7).
         string junction = Path.Combine(workDir, "escape-link");
         var mk = Process.Start(new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + junction + "\" \"" + outsideDir + "\"") {
             UseShellExecute = false, CreateNoWindow = true
@@ -161,8 +190,68 @@ public static class SilentWorkerTests {
             ExpectFault(delegate {
                 files.Write(new Dictionary<string, object> { { "path", Path.Combine(junction, "pwn.txt") }, { "content", "x" } }, scopedPolicy);
             }, "SILENT_LINK_NOT_ALLOWED", "junction write rejected");
+            ExpectFault(delegate {
+                files.Stat(new Dictionary<string, object> { { "path", Path.Combine(junction, "secret.txt") }, { "followSymlinks", true } }, scopedPolicy);
+            }, "SILENT_PATH_DENIED", "followSymlinks stat escaping scoped root must be denied");
             Directory.Delete(junction);
         }
+
+        // P1 #3: Concurrent baseSha256 writes MUST serialize cleanly with 1 success and 1 SILENT_CONFLICT.
+        string raceTarget = Path.Combine(workDir, "race.txt");
+        File.WriteAllText(raceTarget, "initial", new UTF8Encoding(false));
+        string initialSha = Sha256Utf8("initial");
+        int succeeded = 0, conflicted = 0;
+        string winnerSha = null, conflictActual = null;
+        var barrier = new ManualResetEventSlim(false);
+        var t1 = new Thread(delegate {
+            barrier.Wait();
+            try {
+                var r1 = AsMap(files.Write(new Dictionary<string, object> {
+                    { "path", raceTarget }, { "content", "writer-A" }, { "baseSha256", initialSha }
+                }, scopedPolicy));
+                Interlocked.Increment(ref succeeded);
+                winnerSha = (string)r1["sha256"];
+            } catch (SilentFault f) {
+                if (f.Code == "SILENT_CONFLICT") {
+                    Interlocked.Increment(ref conflicted);
+                    conflictActual = f.ActualSha256;
+                }
+            }
+        });
+        var t2 = new Thread(delegate {
+            barrier.Wait();
+            try {
+                var r2 = AsMap(files.Write(new Dictionary<string, object> {
+                    { "path", raceTarget }, { "content", "writer-B" }, { "baseSha256", initialSha }
+                }, scopedPolicy));
+                Interlocked.Increment(ref succeeded);
+                winnerSha = (string)r2["sha256"];
+            } catch (SilentFault f) {
+                if (f.Code == "SILENT_CONFLICT") {
+                    Interlocked.Increment(ref conflicted);
+                    conflictActual = f.ActualSha256;
+                }
+            }
+        });
+        t1.Start(); t2.Start(); barrier.Set();
+        t1.Join(5000); t2.Join(5000);
+        Check(succeeded == 1 && conflicted == 1, "concurrent baseSha256 writes must produce 1 winner and 1 SILENT_CONFLICT");
+        Check(conflictActual == winnerSha, "conflict actualSha256 must match winning write");
+
+        // P1 #4: Revocation/cancellation after temp file flush aborts commit and cleans up temp file.
+        string cancelTarget = Path.Combine(workDir, "cancel-target.txt");
+        File.WriteAllText(cancelTarget, "untouched", new UTF8Encoding(false));
+        using (var cts = new CancellationTokenSource()) {
+            var hookedFiles = new SilentFiles(new[] { blockedDir }, workDir);
+            hookedFiles.BeforeCommitHook = delegate { cts.Cancel(); };
+            ExpectFault(delegate {
+                hookedFiles.Write(new Dictionary<string, object> {
+                    { "path", cancelTarget }, { "content", "must-not-commit" }
+                }, scopedPolicy, cts.Token);
+            }, "SILENT_OUTCOME_UNKNOWN", "cancelled write after temp flush must abort before commit");
+        }
+        Check(File.ReadAllText(cancelTarget) == "untouched", "cancelled write must leave target file untouched");
+        Check(Directory.GetFiles(workDir, ".cliprelay-silent-*.tmp").Length == 0, "cancelled write must remove temp file");
     }
 
     static void TestExecHeadlessEnvBlocklistAndJobTreeKill(string root) {
@@ -213,6 +302,41 @@ public static class SilentWorkerTests {
                 Check(!alive, "grandchild PID " + gpid + " must be terminated by Job Object");
             }
         }
+
+        // P1 #6: Concurrent long command + short commands must never cross-inherit pipes or lose stdout.
+        var longDone = new ManualResetEventSlim(false);
+        var longThread = new Thread(delegate {
+            try {
+                exec.Run(new Dictionary<string, object> {
+                    { "shell", "powershell" },
+                    { "command", "Start-Sleep -Milliseconds 3500; Write-Output long-done" },
+                    { "cwd", root },
+                    { "timeoutMs", 10000 }
+                }, policy, CancellationToken.None);
+            } finally { longDone.Set(); }
+        });
+        longThread.Start();
+        var shortErrors = new List<string>();
+        var shortThreads = new Thread[6];
+        for (int i = 0; i < shortThreads.Length; i++) {
+            int idx = i;
+            shortThreads[i] = new Thread(delegate {
+                string marker = "CONCURRENT_OK_" + idx;
+                var res = AsMap(exec.Run(new Dictionary<string, object> {
+                    { "shell", "cmd" },
+                    { "command", "echo " + marker },
+                    { "cwd", root },
+                    { "timeoutMs", 10000 }
+                }, policy, CancellationToken.None));
+                if ((int)res["exitCode"] != 0 || !((string)res["stdout"]).Contains(marker)) {
+                    lock (shortErrors) shortErrors.Add("short " + idx + " lost stdout: " + res["stdout"]);
+                }
+            });
+            shortThreads[i].Start();
+        }
+        for (int i = 0; i < shortThreads.Length; i++) shortThreads[i].Join(12000);
+        Check(shortErrors.Count == 0, "concurrent exec lost output: " + String.Join("; ", shortErrors));
+        Check(longDone.Wait(12000), "long concurrent exec finished");
     }
 
     static void TestDispatcherMultiplexAndRevocation(string root) {
@@ -243,6 +367,58 @@ public static class SilentWorkerTests {
                 @params = new Dictionary<string, object>()
             }));
             Check(resEvent.Wait(3000), "capabilities response received");
+        }
+
+        // P1 #1: Revoking silentAllowElevatedUser on a running elevated worker must immediately block requests.
+        var elevOutputs = new List<Dictionary<string, object>>();
+        var elevSync = new ManualResetEventSlim(false);
+        var elevRes = new ManualResetEventSlim(false);
+        using (var elev = new SilentDispatcher("elevated-user", delegate(string line) {
+            var map = Json.Deserialize<Dictionary<string, object>>(line);
+            lock (elevOutputs) elevOutputs.Add(map);
+            if ((string)map["kind"] == "sync_ack") elevSync.Set();
+            if ((string)map["kind"] == "res") elevRes.Set();
+        }, new SilentFiles(null, root))) {
+            elev.HandleLine(Json.Serialize(new {
+                kind = "sync",
+                owners = new[] { owner },
+                policy = new { enabled = true, mode = "full", allowedRoots = new string[0], allowElevatedUser = true }
+            }));
+            Check(elevSync.Wait(3000), "elevated initial sync_ack");
+
+            elev.HandleLine(Json.Serialize(new {
+                kind = "req",
+                id = new string('c', 32),
+                owner = owner,
+                op = "capabilities",
+                @params = new Dictionary<string, object>()
+            }));
+            Check(elevRes.Wait(3000), "elevated capabilities allowed while opted in");
+            lock (elevOutputs) Check((bool)elevOutputs[elevOutputs.Count - 1]["ok"], "elevated capabilities ok=true");
+
+            // Flip allowElevatedUser -> false without restarting worker.
+            elevSync.Reset();
+            elevRes.Reset();
+            elev.HandleLine(Json.Serialize(new {
+                kind = "sync",
+                owners = new[] { owner },
+                policy = new { enabled = true, mode = "full", allowedRoots = new string[0], allowElevatedUser = false }
+            }));
+            Check(elevSync.Wait(3000), "elevated revoke sync_ack");
+
+            elev.HandleLine(Json.Serialize(new {
+                kind = "req",
+                id = new string('d', 32),
+                owner = owner,
+                op = "file.stat",
+                @params = new Dictionary<string, object> { { "path", root } }
+            }));
+            Check(elevRes.Wait(3000), "elevated revoked response received");
+            lock (elevOutputs) {
+                var last = elevOutputs[elevOutputs.Count - 1];
+                Check(!(bool)last["ok"] && (string)last["code"] == "SILENT_ELEVATED_USER_BLOCKED",
+                    "running elevated worker must fail closed with SILENT_ELEVATED_USER_BLOCKED after revocation");
+            }
         }
     }
 
