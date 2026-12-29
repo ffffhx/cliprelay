@@ -2,6 +2,7 @@
 const crypto=require('node:crypto');
 const {jsonRequest,endpoint,fault}=require('./mac/paired-transport.cjs');
 const {sameRoute}=require('./mac/routed-store.cjs');
+const {requestSilent,executeSilent}=require('./ai-silent.cjs');
 const id=()=>crypto.randomBytes(16).toString('hex');
 const operations=new Set(['status','profiles','profile','apps','browser.open','browser.observe','browser.action','browser.tabs','browser.navigate','browser.tab_close','browser.handoff','browser.resume','browser.close','windows','window.observe','window.action','window.screenshot']);
 async function request(host,identity,body,signal){
@@ -15,7 +16,7 @@ async function request(host,identity,body,signal){
   return reply;
 }
 class AiController{
-  constructor({getClient,directory,request:send=request,now=Date.now}){Object.assign(this,{getClient,directory,send,now});this.sessions=new Map();this.connecting=false;this.pairing=false;this.closed=false;}
+  constructor({getClient,directory,request:send=request,requestSilent:sendSilent=requestSilent,now=Date.now}){Object.assign(this,{getClient,directory,send,sendSilent,now});this.sessions=new Map();this.connecting=false;this.pairing=false;this.closed=false;}
   async devices(){
     const client=this.getClient();
     const directoryDevices=this.directory?.snapshot?this.directory.snapshot().devices:[];
@@ -101,6 +102,7 @@ class AiController{
       value.pending=['AUTOMATION_BUSY','AUTOMATION_CONTROL_BUSY'].includes(error.code)?previousPending:body;error.requestId=body.requestId;throw error;
     }finally{value.busy=false;if(value.abandoned)void this.release(owner);}
   }
+  async silent(owner,params={}){return executeSilent(this,owner,params);}
   async disconnect(owner,session){
     const value=this.sessions.get(session);if(!value||value.owner!==owner)throw fault('AUTOMATION_SESSION_NOT_FOUND');
     if(value.busy)throw fault('AUTOMATION_BUSY');

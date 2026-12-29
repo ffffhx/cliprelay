@@ -46,12 +46,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Encrypted overlay test failed' }
       - name: Check Windows client and update flow
         run: |
-          foreach ($test in @('windows-package','desktop-viewer-package','desktop-network-package','desktop-user-worker','updates','peer-endpoints','dpi-layout','settings-ui','settings-save-scope','preview-remote-ui','screen-share-picker-ui','screen-share-tray')) {
+          foreach ($test in @('windows-package','desktop-viewer-package','desktop-network-package','desktop-user-worker','silent-worker','updates','peer-endpoints','dpi-layout','settings-ui','settings-save-scope','preview-remote-ui','screen-share-picker-ui','screen-share-tray')) {
             powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "windows/tests/$test.ps1"
             if ($LASTEXITCODE -ne 0) { throw "Windows test failed: $test" }
           }
-          node --test windows/tests/screen-share-protocol.test.cjs
-          if ($LASTEXITCODE -ne 0) { throw 'Screen share tests failed' }
+          node --test windows/tests/screen-share-protocol.test.cjs windows/tests/ai-silent.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Screen share or AI silent tests failed' }
           npm run test:electron
           if ($LASTEXITCODE -ne 0) { throw 'Electron migration tests failed' }
       - name: Package and publish versioned Windows release

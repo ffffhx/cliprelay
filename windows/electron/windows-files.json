@@ -7,6 +7,7 @@
   "desktop-connection.cjs",
   "device-directory.cjs",
   "ai-controller.cjs",
+  "ai-silent.cjs",
   "ai-server.cjs",
   "ai-cli-leases.cjs",
   "ai-mcp.cjs",

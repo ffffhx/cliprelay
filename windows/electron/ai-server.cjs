@@ -77,7 +77,7 @@ class AiServer{
     const stop=()=>{closing=true;clearInterval(timer);this.connections.delete(socket);release();};
     socket.on('error',()=>{});socket.on('close',stop);
     socket.on('data',chunk=>{
-      buffer+=chunk;if(Buffer.byteLength(buffer)>65536){socket.destroy();return;}
+      buffer+=chunk;if(Buffer.byteLength(buffer)>(authenticated?4*1024*1024:65536)){socket.destroy();return;}
       let offset;while((offset=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,offset);buffer=buffer.slice(offset+1);let message;
         try{message=JSON.parse(line);if(!message||typeof message!=='object'||Array.isArray(message)||!Number.isSafeInteger(message.id))throw new Error();}catch{socket.destroy();return;}
         if(!authenticated){
@@ -88,13 +88,19 @@ class AiServer{
             try{lease=this.cli.attach(message.session,message.leaseToken);owner=lease.owner;}
             catch(error){socket.end(JSON.stringify({id:message.id,ok:false,code:error.code})+'\n');return;}
           }
-          authenticated=true;socket.write(JSON.stringify({id:message.id,ok:true,result:{protocol:1,cliLeaseProtocol:1}})+'\n');continue;
+          authenticated=true;socket.write(JSON.stringify({id:message.id,ok:true,result:{protocol:1,cliLeaseProtocol:1,silentProtocol:1}})+'\n');continue;
         }
         if(running){socket.write(JSON.stringify({id:message.id,ok:false,code:'AUTOMATION_BUSY'})+'\n');continue;}
         running=true;
         Promise.resolve().then(async()=>{
           if(cliMode&&lease){this.cli.current(lease);this.cli.touch(lease);}
           if(message.method==='devices')return this.controller.devices();
+          if(message.method==='silent'){
+            if(typeof this.controller.silent!=='function')throw fault('SILENT_UNAVAILABLE');
+            const params=message.params||{};
+            if(cliMode&&lease&&params.session!==undefined&&params.session!==lease.session)throw fault('AUTOMATION_SESSION_NOT_FOUND');
+            return this.controller.silent(owner,params);
+          }
           if(message.method==='pair'){
             if(lease)throw fault('AUTOMATION_BAD_REQUEST');
             if(typeof this.controller.pair!=='function')throw fault('AUTOMATION_UNSUPPORTED');
@@ -122,7 +128,7 @@ class AiServer{
           if(message.method==='execute')return this.controller.execute(owner,message.params||{});
           if(message.method==='disconnect')return this.controller.disconnect(owner,message.params?.session);
           throw fault('AUTOMATION_BAD_REQUEST');
-        }).then(result=>{if(!closing)socket.write(JSON.stringify({id:message.id,ok:true,result})+'\n');},error=>{if(!closing)socket.write(JSON.stringify({id:message.id,ok:false,code:error.code||'AUTOMATION_FAILED',requestId:error.requestId})+'\n');}).finally(()=>{running=false;if(closing)release();});
+        }).then(result=>{if(!closing)socket.write(JSON.stringify({id:message.id,ok:true,result})+'\n');},error=>{if(!closing)socket.write(JSON.stringify({id:message.id,ok:false,code:error.code||'AUTOMATION_FAILED',requestId:error.requestId,...(error.result!==undefined?{result:error.result}:{})})+'\n');}).finally(()=>{running=false;if(closing)release();});
       }
     });
     const authTimer=setTimeout(()=>{if(!authenticated)socket.destroy();},5000);authTimer.unref();socket.once('close',()=>clearTimeout(authTimer));

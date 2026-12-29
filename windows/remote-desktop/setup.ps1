@@ -4,6 +4,8 @@ param(
     [string]$EngineArtifact = $env:CLIPRELAY_HOST_ENGINE_ARTIFACT,
     [switch]$UsePreparedBinaries,
     [switch]$Install,
+    [switch]$EnableSilentChannel,
+    [switch]$AllowElevatedSilentUser,
     [string]$OperatorSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 )
 Set-StrictMode -Version 2.0
@@ -88,7 +90,17 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'engine-files.json') -Destinatio
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'engine.json') -Destination $serviceRoot -Force
 $settingsPath = Join-Path $stateRoot 'service.json'
 if (!(Test-Path -LiteralPath $settingsPath)) {
-    [IO.File]::WriteAllText($settingsPath, (@{operatorSid=$OperatorSid; enabled=$true} | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+    $initialSettings = @{operatorSid=$OperatorSid; enabled=$true}
+    if ($EnableSilentChannel) { $initialSettings['silentEnabled'] = $true; $initialSettings['silentMode'] = 'full' }
+    if ($AllowElevatedSilentUser) { $initialSettings['silentAllowElevatedUser'] = $true }
+    [IO.File]::WriteAllText($settingsPath, ($initialSettings | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+} elseif ($EnableSilentChannel -or $AllowElevatedSilentUser) {
+    $rawSettings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($EnableSilentChannel) { $rawSettings | Add-Member -NotePropertyName silentEnabled -NotePropertyValue $true -Force }
+    if ($AllowElevatedSilentUser) { $rawSettings | Add-Member -NotePropertyName silentAllowElevatedUser -NotePropertyValue $true -Force }
+    $tmpSettings = $settingsPath + '.new'
+    [IO.File]::WriteAllText($tmpSettings, ($rawSettings | ConvertTo-Json -Depth 16), [Text.UTF8Encoding]::new($false))
+    [IO.File]::Replace($tmpSettings, $settingsPath, $null)
 }
 $binary = '"' + (Join-Path $serviceRoot 'ClipRelay.Remote.Service.exe') + '"'
 if ($null -eq $existing) {

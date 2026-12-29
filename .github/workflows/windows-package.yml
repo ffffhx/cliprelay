@@ -25,7 +25,7 @@ jobs:
       - name: Validate installation and feature protocols
         run: |
           New-Item -ItemType Directory -Path .tools/uu-parity -Force | Out-Null
-          foreach ($test in @('windows-package','desktop-viewer-package','desktop-network-package','desktop-user-worker','file-transfer','clipboard-exchange','privacy-screen','session-lock','audio-mute','wake','terminal','paired-targets','legacy-policy','peer-endpoints','settings-save-scope','paired-relay','service-process-access','host-pairing','host-clients','engine-admin','remote-lan-pair-ui','authentication-protocol','image-protocol','multi-peer-broadcast')) {
+          foreach ($test in @('windows-package','desktop-viewer-package','desktop-network-package','desktop-user-worker','silent-worker','file-transfer','clipboard-exchange','privacy-screen','session-lock','audio-mute','wake','terminal','paired-targets','legacy-policy','peer-endpoints','settings-save-scope','paired-relay','service-process-access','host-pairing','host-clients','engine-admin','remote-lan-pair-ui','authentication-protocol','image-protocol','multi-peer-broadcast')) {
             $testOptions = @()
             if ($test -eq 'multi-peer-broadcast') { $testOptions = @('-Clipboard') }
             powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "windows/tests/$test.ps1" @testOptions
@@ -37,8 +37,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Client management settings failed' }
           npm run test:electron
           if ($LASTEXITCODE -ne 0) { throw 'Electron tests failed' }
-          node --test windows/tests/pairing-auto-approve.test.cjs
-          if ($LASTEXITCODE -ne 0) { throw 'Pairing auto-approval tests failed' }
+          node --test windows/tests/pairing-auto-approve.test.cjs windows/tests/ai-silent.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Pairing auto-approval or AI silent tests failed' }
           node --test windows/tests/desktop-clipboard.test.cjs windows/tests/desktop-clipboard-protocol.test.cjs windows/tests/mac-controller.test.cjs windows/tests/electron-mac-legacy.test.cjs windows/tests/desktop-terminal-window.test.cjs
           if ($LASTEXITCODE -ne 0) { throw 'Async clipboard tests failed' }
           node --test windows/tests/desktop-clipboard-sync.test.cjs windows/tests/desktop-clipboard-ui.test.cjs

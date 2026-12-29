@@ -33,6 +33,13 @@ public static class DesktopUserWorkerTests {
         Check(!DesktopUserProcess.ShouldRelaunchAutomation(false, false, false), "standard user must not relaunch");
         Check(!DesktopUserProcess.ShouldRelaunchAutomation(false, false, true), "standard user with elevated shell must not relaunch");
         Check(!DesktopUserProcess.ShouldRelaunchAutomation(false, false, null), "standard user without shell must not relaunch");
+
+        // Silent worker mirrors the exact anti-1314 relaunch rules (SYSTEM always drops).
+        Check(DesktopUserProcess.ShouldRelaunchSilent(true, true, false), "silent SYSTEM + unelevated shell must relaunch");
+        Check(DesktopUserProcess.ShouldRelaunchSilent(true, true, true), "silent SYSTEM + elevated shell must relaunch");
+        Check(DesktopUserProcess.ShouldRelaunchSilent(false, true, false), "silent elevated dev caller under unelevated Explorer must de-elevate");
+        Check(!DesktopUserProcess.ShouldRelaunchSilent(false, true, true), "silent elevated worker under elevated Explorer must not re-enter RunWorker");
+        Check(!DesktopUserProcess.ShouldRelaunchSilent(false, false, false), "silent standard user must not relaunch");
     }
 
     static void TestFallbackSessionSelection() {

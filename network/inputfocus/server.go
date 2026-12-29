@@ -696,6 +696,11 @@ func serveHostWithEngineAccess(ctx context.Context, dir, executable string, acce
 	automationDone := make(chan struct{})
 	go func() { defer close(automationDone); automationManager.maintain(ctx) }()
 	defer func() { cancel(); <-automationDone }()
+	silentManager := newSilentControl(clients, filepath.Join(dir, "service.json"), executable)
+	defer silentManager.close()
+	silentDone := make(chan struct{})
+	go func() { defer close(silentDone); silentManager.maintain(ctx) }()
+	defer func() { cancel(); <-silentDone }()
 	// Start the user worker on host startup so an interrupted microphone switch
 	// is recovered before the next phone dictation. This does not start recording.
 	_, _ = voice.read("voice-status")
@@ -709,6 +714,7 @@ func serveHostWithEngineAccess(ctx context.Context, dir, executable string, acce
 	server.Handler = withInputState(terminalManager.handler(wakeManager.handler(server.Handler)), clients, engineInputProviderWithAccess(access))
 	server.Handler = automationManager.handler(server.Handler)
 	server.Handler = herdrManager.handler(server.Handler)
+	server.Handler = silentManager.handler(server.Handler)
 	pairer := newLANPairerWithAccess(ctx, dir, cert, access)
 	pairer.managed = managed
 	if managed && executable != "" {

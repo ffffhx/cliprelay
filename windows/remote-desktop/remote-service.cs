@@ -408,6 +408,9 @@ namespace ClipRelay.Remote {
             if (action == "status") {
                 lock (gate) return new { enabled = Enabled, running = IsRunning, ready = IsReady, port = 48789, name = Environment.MachineName, pid = IsRunning ? child.Id : 0, version = "2026.914.233613" };
             }
+            if (action == "silentPolicy") {
+                lock (gate) return SilentPolicyStore.HandlePipeRequest(settings, request, SaveSettings);
+            }
             if (action == "enable" || action == "disable") {
                 lock (gate) { settings["enabled"] = action == "enable"; SaveSettings(); if (!Enabled) { StopNetwork(); StopEngine(); } }
                 return new { enabled = action == "enable" };
@@ -506,6 +509,7 @@ namespace ClipRelay.Remote {
             if (args.Length == 1 && args[0] == "--terminal-probe") return TerminalWorker.Run();
             if (args.Length == 1 && args[0] == "--herdr-probe") return HerdrWorker.Run();
             if (args.Length == 1 && args[0] == "--automation-probe") return AutomationWorker.Run();
+            if (args.Length == 1 && args[0] == "--silent-probe") return SilentWorker.Run();
             if (args.Length == 1 && args[0] == "--voice-recover") return VoiceInput.Run(true);
             if (args.Length == 1 && args[0] == "--focus-probe") return InputFocus.Run();
             if (args.Length == 2 && args[0] == "--terminate") {

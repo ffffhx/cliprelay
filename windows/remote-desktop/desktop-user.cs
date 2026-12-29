@@ -63,6 +63,11 @@ namespace ClipRelay.Remote {
             return isAdministrator && shellIsAdministrator == false;
         }
 
+        internal static bool ShouldRelaunchSilent(bool isSystem, bool isAdministrator, bool? shellIsAdministrator) {
+            if (isSystem) return true;
+            return isAdministrator && shellIsAdministrator == false;
+        }
+
         internal static bool ShouldRelaunchAutomation() {
             using (var identity = WindowsIdentity.GetCurrent()) {
                 if (identity.IsSystem) return true;
@@ -167,12 +172,12 @@ namespace ClipRelay.Remote {
         }
 
         static int WorkerFailure(string argument,string stage) {
-            if(argument=="--terminal-probe" || argument=="--automation-probe" || argument=="--herdr-probe")Console.Error.WriteLine("DESKTOP_USER_WORKER "+stage+" "+Marshal.GetLastWin32Error());
+            if(argument=="--terminal-probe" || argument=="--automation-probe" || argument=="--herdr-probe" || argument=="--silent-probe")Console.Error.WriteLine("DESKTOP_USER_WORKER "+stage+" "+Marshal.GetLastWin32Error());
             return 2;
         }
 
-        public static int RunWorker(string argument) {
-            if (argument != "--file-probe" && argument != "--clipboard-probe" && argument != "--privacy-probe" && argument != "--audio-mute-probe" && argument != "--audio-mute-recover" && argument != "--terminal-probe" && argument != "--automation-probe" && argument != "--herdr-probe") throw new ArgumentException("Unknown desktop worker");
+        public static int RunWorker(string argument, bool allowElevatedUser = false) {
+            if (argument != "--file-probe" && argument != "--clipboard-probe" && argument != "--privacy-probe" && argument != "--audio-mute-probe" && argument != "--audio-mute-recover" && argument != "--terminal-probe" && argument != "--automation-probe" && argument != "--herdr-probe" && argument != "--silent-probe") throw new ArgumentException("Unknown desktop worker");
             IntPtr original = IntPtr.Zero, token = IntPtr.Zero, environment = IntPtr.Zero, job = IntPtr.Zero;
             var info = new ProcessInfo();
             try {
@@ -191,6 +196,10 @@ namespace ClipRelay.Remote {
                     // even on installations with UAC disabled.
                     if ((argument == "--terminal-probe" || argument == "--herdr-probe") &&
                         new WindowsPrincipal(shellIdentity).IsInRole(WindowsBuiltInRole.Administrator))
+                        return WorkerFailure(argument,"elevated-shell");
+                    if (argument == "--silent-probe" &&
+                        new WindowsPrincipal(shellIdentity).IsInRole(WindowsBuiltInRole.Administrator) &&
+                        !allowElevatedUser)
                         return WorkerFailure(argument,"elevated-shell");
                 }
                 if (!DuplicateTokenEx(original, 0xF01FF, IntPtr.Zero, 2, 1, out token) ||
@@ -211,7 +220,7 @@ namespace ClipRelay.Remote {
                 string executable = typeof(DesktopUserProcess).Assembly.Location;
                 bool created=CreateProcessAsUser(token, executable, new StringBuilder("\"" + executable + "\" " + argument),
                     IntPtr.Zero, IntPtr.Zero, stdio, 0x08000404, environment, Path.GetDirectoryName(executable), ref startup, out info);
-                if(!created && pid!=0 && (argument=="--terminal-probe" || argument=="--automation-probe" || argument=="--herdr-probe") && Marshal.GetLastWin32Error()==1314) {
+                if(!created && pid!=0 && (argument=="--terminal-probe" || argument=="--automation-probe" || argument=="--herdr-probe" || argument=="--silent-probe") && Marshal.GetLastWin32Error()==1314) {
                     // An elevated user test/development host lacks the SYSTEM
                     // primary-token assignment privilege. Use the same limited
                     // shell token, still suspended and in a kill-on-close job.
