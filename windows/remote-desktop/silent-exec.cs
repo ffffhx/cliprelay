@@ -342,6 +342,7 @@ namespace ClipRelay.Remote {
         }
 
         public object Run(Dictionary<string, object> p, SilentPolicy policy, CancellationToken cancellation) {
+            if (cancellation.IsCancellationRequested) throw new SilentFault("SILENT_OUTCOME_UNKNOWN");
             string appName, cmdLine;
             BuildCommandLine(p, out appName, out cmdLine);
 
@@ -387,6 +388,7 @@ namespace ClipRelay.Remote {
                 // Serialize only inheritable-pipe creation + CreateProcessW + closing child ends
                 // so concurrent commands can NEVER cross-inherit each other's pipe write handles.
                 lock (SpawnGate) {
+                    if (cancellation.IsCancellationRequested) throw new SilentFault("SILENT_OUTCOME_UNKNOWN");
                     try {
                         var sa = new SecurityAttributes {
                             length = Marshal.SizeOf(typeof(SecurityAttributes)),
@@ -436,43 +438,58 @@ namespace ClipRelay.Remote {
                     }
                 }
 
-                if (!AssignProcessToJobObject(job, pi.process) || ResumeThread(pi.thread) == UInt32.MaxValue) {
+                if (!AssignProcessToJobObject(job, pi.process)) {
                     TerminateProcess(pi.process, 1);
                     throw new SilentFault("SILENT_UNAVAILABLE");
                 }
-                CloseHandle(pi.thread); pi.thread = IntPtr.Zero;
-
-                // Feed stdin asynchronously and close pipe immediately.
-                IntPtr localStdinWrite = stdinWrite;
-                stdinWrite = IntPtr.Zero;
-                Task stdinTask = Task.Run(delegate {
-                    using (var safe = new SafeFileHandle(localStdinWrite, true))
-                    using (var s = new FileStream(safe, FileAccess.Write, 4096, false)) {
-                        try {
-                            if (stdinBytes != null && stdinBytes.Length > 0) {
-                                s.Write(stdinBytes, 0, stdinBytes.Length);
-                                s.Flush();
-                            }
-                        } catch { }
-                    }
-                });
-
-                stdoutOwnedByDrain = true;
-                stderrOwnedByDrain = true;
-                IntPtr localStdout = stdoutRead; stdoutRead = IntPtr.Zero;
-                IntPtr localStderr = stderrRead; stderrRead = IntPtr.Zero;
-
-                Task<BoundedDrainResult> outTask = Task.Run(delegate { return DrainPipe(localStdout, maxOutputBytes); });
-                Task<BoundedDrainResult> errTask = Task.Run(delegate { return DrainPipe(localStderr, maxOutputBytes); });
 
                 bool timedOut = false;
                 bool cancelled = false;
-                using (var cancelReg = cancellation.Register(delegate {
+                Task stdinTask;
+                Task<BoundedDrainResult> outTask;
+                Task<BoundedDrainResult> errTask;
+
+                // Register cancellation BEFORE resuming the suspended process so revocation
+                // occurring before or concurrently with ResumeThread cannot execute user code.
+                using (var cancelReg = cancellation.Register(delegate() {
                     IntPtr activeJob = job;
                     if (activeJob != IntPtr.Zero) {
                         try { TerminateJobObject(activeJob, 1); } catch { }
                     }
                 })) {
+                    if (cancellation.IsCancellationRequested) {
+                        TerminateProcess(pi.process, 1);
+                        throw new SilentFault("SILENT_OUTCOME_UNKNOWN");
+                    }
+                    if (ResumeThread(pi.thread) == UInt32.MaxValue) {
+                        TerminateProcess(pi.process, 1);
+                        throw new SilentFault("SILENT_UNAVAILABLE");
+                    }
+                    CloseHandle(pi.thread); pi.thread = IntPtr.Zero;
+
+                    // Feed stdin asynchronously and close pipe immediately.
+                    IntPtr localStdinWrite = stdinWrite;
+                    stdinWrite = IntPtr.Zero;
+                    stdinTask = Task.Run(delegate() {
+                        using (var safe = new SafeFileHandle(localStdinWrite, true))
+                        using (var s = new FileStream(safe, FileAccess.Write, 4096, false)) {
+                            try {
+                                if (stdinBytes != null && stdinBytes.Length > 0) {
+                                    s.Write(stdinBytes, 0, stdinBytes.Length);
+                                    s.Flush();
+                                }
+                            } catch { }
+                        }
+                    });
+
+                    stdoutOwnedByDrain = true;
+                    stderrOwnedByDrain = true;
+                    IntPtr localStdout = stdoutRead; stdoutRead = IntPtr.Zero;
+                    IntPtr localStderr = stderrRead; stderrRead = IntPtr.Zero;
+
+                    outTask = Task.Run(delegate() { return DrainPipe(localStdout, maxOutputBytes); });
+                    errTask = Task.Run(delegate() { return DrainPipe(localStderr, maxOutputBytes); });
+
                     int remaining = timeoutMs;
                     while (true) {
                         if (cancellation.IsCancellationRequested) {

@@ -212,6 +212,23 @@ namespace ClipRelay.Remote {
             CancellationTokenSource cts,
             bool reservedExec) {
             try {
+                // Re-check authorization & elevation after thread-pool scheduling and before any side effect.
+                string preBlocked = null;
+                lock (stateGate) {
+                    if (!owners.Contains(owner)) preBlocked = "SILENT_UNPAIRED";
+                    else if (op != "capabilities" && !policy.Enabled) preBlocked = "SILENT_DISABLED";
+                    else if (IsElevationBlocked(policy)) preBlocked = "SILENT_ELEVATED_USER_BLOCKED";
+                    else currentPolicy = policy;
+                }
+                if (preBlocked != null) {
+                    EmitError(id, preBlocked);
+                    return;
+                }
+                if (cts.IsCancellationRequested) {
+                    EmitError(id, "SILENT_OUTCOME_UNKNOWN");
+                    return;
+                }
+
                 object result;
                 if (op == "capabilities") {
                     result = BuildCapabilities(currentPolicy);

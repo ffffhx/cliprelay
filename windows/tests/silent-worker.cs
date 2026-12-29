@@ -203,7 +203,7 @@ public static class SilentWorkerTests {
         int succeeded = 0, conflicted = 0;
         string winnerSha = null, conflictActual = null;
         var barrier = new ManualResetEventSlim(false);
-        var t1 = new Thread(delegate {
+        var t1 = new Thread(delegate() {
             barrier.Wait();
             try {
                 var r1 = AsMap(files.Write(new Dictionary<string, object> {
@@ -218,7 +218,7 @@ public static class SilentWorkerTests {
                 }
             }
         });
-        var t2 = new Thread(delegate {
+        var t2 = new Thread(delegate() {
             barrier.Wait();
             try {
                 var r2 = AsMap(files.Write(new Dictionary<string, object> {
@@ -303,9 +303,23 @@ public static class SilentWorkerTests {
             }
         }
 
+        // P1-B: Pre-cancelled token must abort BEFORE spawning/resuming child (zero side effects).
+        string neverCreated = Path.Combine(root, "must-not-exist.txt");
+        using (var preCancelled = new CancellationTokenSource()) {
+            preCancelled.Cancel();
+            ExpectFault(delegate {
+                exec.Run(new Dictionary<string, object> {
+                    { "shell", "cmd" },
+                    { "command", "echo pwn > \"" + neverCreated + "\"" },
+                    { "cwd", root }
+                }, policy, preCancelled.Token);
+            }, "SILENT_OUTCOME_UNKNOWN", "pre-cancelled exec must abort before spawn/resume");
+        }
+        Check(!File.Exists(neverCreated), "pre-cancelled exec must not produce side effects");
+
         // P1 #6: Concurrent long command + short commands must never cross-inherit pipes or lose stdout.
         var longDone = new ManualResetEventSlim(false);
-        var longThread = new Thread(delegate {
+        var longThread = new Thread(delegate() {
             try {
                 exec.Run(new Dictionary<string, object> {
                     { "shell", "powershell" },
@@ -320,7 +334,7 @@ public static class SilentWorkerTests {
         var shortThreads = new Thread[6];
         for (int i = 0; i < shortThreads.Length; i++) {
             int idx = i;
-            shortThreads[i] = new Thread(delegate {
+            shortThreads[i] = new Thread(delegate() {
                 string marker = "CONCURRENT_OK_" + idx;
                 var res = AsMap(exec.Run(new Dictionary<string, object> {
                     { "shell", "cmd" },
