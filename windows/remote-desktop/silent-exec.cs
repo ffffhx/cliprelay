@@ -196,11 +196,11 @@ namespace ClipRelay.Remote {
             if (hasCommand && !hasShell) throw new SilentFault("SILENT_BAD_REQUEST");
 
             if (hasArgv) {
-                var arr = rawArgv as object[];
-                if (arr == null || arr.Length < 1 || arr.Length > MaxArgvItems) throw new SilentFault("SILENT_BAD_REQUEST");
+                var arr = rawArgv as IList;
+                if (arr == null || arr.Count < 1 || arr.Count > MaxArgvItems) throw new SilentFault("SILENT_BAD_REQUEST");
                 int totalBytes = 0;
-                var parts = new string[arr.Length];
-                for (int i = 0; i < arr.Length; i++) {
+                var parts = new string[arr.Count];
+                for (int i = 0; i < arr.Count; i++) {
                     string s = arr[i] as string;
                     if (s == null || s.IndexOf('\0') >= 0) throw new SilentFault("SILENT_BAD_REQUEST");
                     if (i == 0 && String.IsNullOrWhiteSpace(s)) throw new SilentFault("SILENT_BAD_REQUEST");

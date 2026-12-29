@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -90,6 +91,13 @@ public static class SilentWorkerTests {
             { "mode", "full" }
         }, delegate { saves++; }));
         Check(saves == 1 && (bool)res["enabled"] && (bool)res["allowElevatedUser"], "pipe silentPolicy update persists");
+
+        // Regression: JavaScriptSerializer.Deserialize<Dictionary<string, object>> yields ArrayList for JSON arrays.
+        var pipeScopedReq = Json.Deserialize<Dictionary<string, object>>("{\"action\":\"silentPolicy\",\"enabled\":true,\"allowedRoots\":[\"C:\\\\work\"]}");
+        var pipeScopedSettings = new Dictionary<string, object> { { "enabled", true } };
+        var pipeScopedRes = AsMap(SilentPolicyStore.HandlePipeRequest(pipeScopedSettings, pipeScopedReq, delegate { }));
+        Check((bool)pipeScopedRes["enabled"] && (string)pipeScopedRes["mode"] == "scoped" && ((IList)pipeScopedRes["allowedRoots"]).Count == 1,
+            "pipe silentPolicy ArrayList allowedRoots switches default mode to scoped");
     }
 
     static void TestFilesAtomicOptimisticLockAndSecurity(string root) {
@@ -175,7 +183,7 @@ public static class SilentWorkerTests {
         var st = AsMap(files.Stat(new Dictionary<string, object> { { "path", target } }, scopedPolicy));
         Check((bool)st["exists"] && (string)st["kind"] == "file", "file.stat matches");
         var ls = AsMap(files.List(new Dictionary<string, object> { { "path", Path.GetDirectoryName(target) } }, scopedPolicy));
-        Check(((object[])ls["entries"]).Length == 1, "file.list matches");
+        Check(((IList)ls["entries"]).Count == 1, "file.list matches");
 
         // NTFS junction escape defense (including file.stat with followSymlinks=true — Minor #7).
         string junction = Path.Combine(workDir, "escape-link");
@@ -259,6 +267,13 @@ public static class SilentWorkerTests {
         var exec = new SilentExec(files);
         var policy = new SilentPolicy { Enabled = true, Mode = "full", AllowedRoots = new string[0] };
 
+        // Regression: BuildCommandLine accepts ArrayList argv from JavaScriptSerializer.Deserialize<Dictionary<string, object>>.
+        string parsedApp, parsedCmd;
+        SilentExec.BuildCommandLine(
+            Json.Deserialize<Dictionary<string, object>>("{\"argv\":[\"cmd.exe\",\"/c\",\"echo\",\"ok\"]}"),
+            out parsedApp, out parsedCmd);
+        Check(parsedApp == null && parsedCmd == "cmd.exe /c echo ok", "ArrayList argv accepted by BuildCommandLine");
+
         // Blocked env vars rejected.
         ExpectFault(delegate {
             exec.Run(new Dictionary<string, object> {
@@ -290,7 +305,7 @@ public static class SilentWorkerTests {
             { "shell", "powershell" },
             { "command", "$p = Start-Process -FilePath ping.exe -ArgumentList '-t','127.0.0.1' -WindowStyle Hidden -PassThru; Set-Content -Path '" + pidFile.Replace("'", "''") + "' -Value $p.Id; Start-Sleep -Seconds 30" },
             { "cwd", root },
-            { "timeoutMs", 1500 }
+            { "timeoutMs", 2500 }
         }, policy, CancellationToken.None));
         Check((bool)timed["timedOut"] && timed["exitCode"] == null, "timeout returned timedOut=true and null exitCode");
         if (File.Exists(pidFile)) {

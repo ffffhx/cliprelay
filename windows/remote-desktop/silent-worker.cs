@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -94,13 +95,11 @@ namespace ClipRelay.Remote {
         void HandleSync(Dictionary<string, object> msg) {
             var nextOwners = new HashSet<string>();
             object rawOwners;
-            if (msg.TryGetValue("owners", out rawOwners) && rawOwners is object[]) {
-                var arr = (object[])rawOwners;
-                if (arr.Length <= 256) {
-                    for (int i = 0; i < arr.Length; i++) {
-                        string o = arr[i] as string;
-                        if (o != null && Hex64.IsMatch(o)) nextOwners.Add(o);
-                    }
+            var arr = msg.TryGetValue("owners", out rawOwners) ? rawOwners as IList : null;
+            if (arr != null && arr.Count <= 256) {
+                for (int i = 0; i < arr.Count; i++) {
+                    string o = arr[i] as string;
+                    if (o != null && Hex64.IsMatch(o)) nextOwners.Add(o);
                 }
             }
             object rawPolicy;

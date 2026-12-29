@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Web.Script.Serialization;
@@ -134,10 +135,10 @@ namespace ClipRelay.Remote {
 
         static bool TryParseRoots(object raw, out string[] roots) {
             roots = new string[0];
-            var array = raw as object[];
-            if (array == null || array.Length > MaxAllowedRoots) return false;
-            var list = new List<string>(array.Length);
-            for (int i = 0; i < array.Length; i++) {
+            var array = raw as IList;
+            if (array == null || array.Count > MaxAllowedRoots) return false;
+            var list = new List<string>(array.Count);
+            for (int i = 0; i < array.Count; i++) {
                 string item = array[i] as string;
                 if (String.IsNullOrWhiteSpace(item)) return false;
                 string trimmed = item.Trim();
@@ -243,7 +244,7 @@ namespace ClipRelay.Remote {
                 string[] parsed;
                 if (TryParseRoots(persistedRoots, out parsed)) storedRoots = parsed;
             }
-            string storedMode = current.Mode;
+            string storedMode = current.Enabled ? current.Mode : (storedRoots.Length > 0 ? "scoped" : "full");
             object persistedMode;
             if (!current.Enabled && settings.TryGetValue("silentMode", out persistedMode) && persistedMode is string) {
                 string m = (string)persistedMode;
