@@ -23,8 +23,13 @@ SOURCES = {
         'scripts/prepare_desktop_client.py',
         'scripts/test_desktop_input.py',
         'scripts/test_desktop_audio.py',
-        'windows/electron/mac',
-        'windows/tests',
+        'windows/electron/mac/input-protocol.cjs',
+        'windows/tests/desktop-input.test.cjs',
+        'windows/tests/desktop-input-session.test.cjs',
+        'windows/tests/stream-viewer-input.test.cjs',
+        'windows/tests/stream-statistics.test.cjs',
+        'windows/tests/stream-viewer.test.cjs',
+        'windows/tests/desktop-connection.test.cjs',
     ],
     'network': [
         'network',
@@ -82,6 +87,12 @@ def live_artifacts(run, artifact_name):
     return any(not item['expired'] and (not artifact_name or item['name'] == artifact_name) for item in artifacts)
 
 
+def runner_acquisition_failure(run_id):
+    jobs = gh('api', f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}/jobs").get('jobs', [])
+    failed = [job for job in jobs if job.get('conclusion') in ('failure', 'cancelled')]
+    return bool(failed) and all(len(job.get('steps') or []) == 0 for job in failed)
+
+
 def resolve_one(item):
     key, (variable, workflow, artifact_name) = item
     selected = os.environ.get(variable, '')
@@ -101,6 +112,7 @@ def resolve_one(item):
             started = datetime.now(timezone.utc).replace(microsecond=0)
             subprocess.run(['gh', 'workflow', 'run', workflow, '--ref', 'main'], check=True)
             deadline = time.monotonic() + 140 * 60
+            retries = 0
             while time.monotonic() < deadline:
                 runs = gh('run', 'list', '--workflow', workflow, '--branch', 'main', '--event', 'workflow_dispatch',
                           '--limit', '20', '--json', 'databaseId,headSha,createdAt,status,conclusion')
@@ -110,10 +122,16 @@ def resolve_one(item):
                     if run['headSha'] != os.environ['GITHUB_SHA']:
                         raise RuntimeError(f'{workflow}: main advanced; the newer desktop release will publish instead')
                     if run['status'] == 'completed':
-                        if run['conclusion'] != 'success' or not live_artifacts(run['databaseId'], artifact_name):
-                            raise RuntimeError(f'{workflow}: component build or acceptance failed')
-                        selected = str(run['databaseId'])
-                        break
+                        if run['conclusion'] == 'success' and live_artifacts(run['databaseId'], artifact_name):
+                            selected = str(run['databaseId'])
+                            break
+                        if retries < 2 and runner_acquisition_failure(run['databaseId']):
+                            retries += 1
+                            time.sleep(30)
+                            subprocess.run(['gh', 'run', 'rerun', str(run['databaseId']), '--failed'], check=True)
+                            time.sleep(30)
+                            continue
+                        raise RuntimeError(f'{workflow}: component build or acceptance failed')
                 time.sleep(30)
             if not selected:
                 raise RuntimeError(f'{workflow}: component build timed out')
@@ -123,7 +141,9 @@ def resolve_one(item):
 
 
 def resolve():
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    # Resolve sequentially so macOS arm64 component builds never contend for the
+    # same hosted runner pool simultaneously.
+    with ThreadPoolExecutor(max_workers=1) as executor:
         values = dict(executor.map(resolve_one, COMPONENTS.items()))
     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
         for key, value in values.items():
