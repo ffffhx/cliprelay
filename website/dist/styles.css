@@ -22,3 +22,16 @@ html{scroll-padding-top:24px}.skip-link{position:fixed;top:12px;left:12px;transf
 @container preview (max-width:760px){.site .demo-description .hint{text-align:left}.site .release-info{font-size:12px}.site .release-info a{font-size:11px}.site .platform-meta{font-size:10px}.site .mac-install-note{font-size:11px}.site .release-date{font-size:10px}.site .menu-toggle{min-width:44px;padding-inline:10px}.site .site-header{gap:8px}.site .site-header .btn{gap:8px;padding-inline:11px}}
 
 html{scroll-behavior:smooth}@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+
+.workflows{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:40px;margin-top:44px}
+.workflows h3{display:flex;align-items:center;gap:10px;font-size:18px;line-height:1.5}
+.workflows .icon{color:var(--blue);width:20px;height:20px}
+.workflows p{margin-top:12px;color:var(--muted);font-size:14px;line-height:1.9}
+.site .demo-description{line-height:1.8;min-height:46px}
+.site .download-footnote{margin-top:22px;line-height:1.9;font-size:13px}
+.site .mac-install-note{margin-top:8px;font-size:12px}
+@container preview (max-width:760px){
+  .workflows{grid-template-columns:1fr;gap:26px;margin-top:32px}
+  .workflows p{margin-top:8px}
+  .site .demo-description{min-height:92px}
+}

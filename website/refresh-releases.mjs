@@ -36,7 +36,8 @@ for(const [platform,channel] of Object.entries(channels)){
     for(const arch of ['arm64','x64']){
       const asset=release.assets.find(item=>item.name===`ClipRelay-macOS-${arch}-${version}.zip`);
       const info=metadata.assets?.[arch];
-      if(!asset||asset.browser_download_url!==prefix+asset.name||info?.downloadUrl!==asset.browser_download_url||info.size!==asset.size||info.host!==true||info.streamAcceptance!=='deferred')throw new Error('Review macOS capabilities and acceptance notice before updating this page');
+      const expectedStreaming=arch==='x64'?'passed':'deferred';
+      if(!asset||asset.browser_download_url!==prefix+asset.name||info?.downloadUrl!==asset.browser_download_url||info.size!==asset.size||info.host!==true||info.streamAcceptance!==expectedStreaming)throw new Error('Review macOS capabilities and acceptance notice before updating this page');
       replaceOne(new RegExp(`data-download="macos-${arch}" href="[^"]+"`),`data-download="macos-${arch}" href="${asset.browser_download_url}"`);
       replaceOne(new RegExp(`data-size="macos-${arch}">[^<]+`),`data-size="macos-${arch}">${(asset.size/1048576).toFixed(1)} MB`);
       report.push({platform:`macos-${arch}`,version,download:asset.browser_download_url,size:asset.size});
@@ -68,4 +69,4 @@ for(const [platform,channel] of Object.entries(channels)){
 const date=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'long',day:'numeric',timeZone:'Asia/Shanghai'}).format(new Date());
 replaceOne(/正式版信息核对于 [^<]+/,`正式版信息核对于 ${date}`);
 await writeFile(page,html,'utf8');
-console.log(JSON.stringify({updated:report,reminder:'Review development-feature notices before publishing.'},null,2));
+console.log(JSON.stringify({updated:report,reminder:'Review cloud mirror notices and verify every download before publishing.'},null,2));

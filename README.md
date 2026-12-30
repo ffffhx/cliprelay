@@ -4,7 +4,7 @@
 
 # ClipRelay
 
-[官网与下载](https://cliprelay.zestybead3.chatgpt.site) · [版本发布](https://github.com/ffffhx/cliprelay/releases)
+[官网与下载](https://cliprelay.fengf0099.chatgpt.site/) · [版本发布](https://github.com/ffffhx/cliprelay/releases)
 
 Mac、Windows 与 Android 手机在同一局域网内互传文本和截图的小工具。选中或截图即发，对方直接粘贴。
 

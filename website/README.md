@@ -17,9 +17,9 @@ node preview.mjs
 - `dist/app.js`：移动导航、键盘功能切换和用户触发的跨屏接力演示。
 - `dist/assets/logo.png`：复用 ClipRelay 项目标识。
 
-发布新应用版本后运行 `node refresh-releases.mjs`，从公开 GitHub Releases 与云端更新清单核对版本和下载地址并更新页面，再按 Sites 工作流发布官网。脚本不发布应用版本，不上传安装包。官网将开发中的 AI 接口与正式下载版本分开描述；Windows 0.4.3 正式发布后还需人工核对并更新相关功能状态文案。
+发布新应用版本后运行 `node refresh-releases.mjs`，从公开 GitHub Releases 与云端更新清单核对版本和下载地址并更新页面，再按 Sites 工作流发布官网。脚本不发布应用版本，不上传安装包。云端同步滞后时优先使用 GitHub 正式包。发布前核对每个下载入口的最终 HTTP 状态和文件大小，并检查云端旧版提示是否仍适用。
 
-macOS 分别显示 Apple Silicon 与 Intel 下载，核对 Release 中的 `macos-update.json`、两个 ZIP 的地址与大小。当前展示完整功能、未公证、串流验收后置的发布状态；签名、公证、功能范围或验收状态变化时，刷新脚本会停止，需先更新对应说明再发布页面。
+macOS 分别显示 Apple Silicon 与 Intel 下载，核对 Release 中的 `macos-update.json`、两个 ZIP 的地址与大小。当前版本未公证，Intel 已通过串流验收，Apple Silicon 尚待验收。签名、公证、功能范围或验收状态变化时，刷新脚本会停止，需先更新对应说明再发布页面。
 
 页面中的设备和窗口是功能示意，不代表实时设备状态。页面不读取设备目录、不发起远控，也不收集访客信息；功能操作仅发生在用户安装的应用中。
 
