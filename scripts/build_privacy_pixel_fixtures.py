@@ -5,13 +5,83 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
+import sys
+import tarfile
 import tempfile
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ['scripts/privacy_fixture/decode.c', 'scripts/privacy_fixture/colors.mm',
            'scripts/privacy_fixture/CMakeLists.txt', 'scripts/build_privacy_pixel_fixtures.py',
            'engine/desktop-client/upstream.json']
+FFMPEG_PIN = {
+    'url': 'https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.1.tar.gz',
+    'sha256': 'f117507dc501f2a6c11f9241d8d0c3213846cfad91764361af37befd6b6c523d',
+}
+
+
+def download_verified(url, sha256, destination):
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response, destination.open('wb') as out:
+                shutil.copyfileobj(response, out)
+            break
+        except Exception:
+            if attempt == 2:
+                raise
+    digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+    if digest != sha256:
+        raise RuntimeError(f'SHA-256 mismatch for {url}: got {digest}, expected {sha256}')
+
+
+def extract_tarball(archive_path, destination):
+    kwargs = {'filter': 'data'} if sys.version_info >= (3, 12) else {}
+    with tarfile.open(archive_path) as archive:
+        archive.extractall(destination, **kwargs)
+    children = [child for child in destination.iterdir() if child.is_dir()]
+    assert len(children) == 1
+    return children[0]
+
+
+def ensure_ffmpeg(deps, env, run):
+    pkgconfig = deps / 'lib' / 'pkgconfig'
+    existing = env.get('PKG_CONFIG_PATH', '')
+    parts = [str(pkgconfig)] + ([existing] if existing else [])
+    env['PKG_CONFIG_PATH'] = os.pathsep.join(parts)
+    if not shutil.which('pkg-config', path=env.get('PATH')):
+        brew_env = dict(env, HOMEBREW_NO_AUTO_UPDATE='1',
+                        HOMEBREW_NO_INSTALL_UPGRADE='1',
+                        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK='1')
+        subprocess.run(['brew', 'install', 'pkgconf'], env=brew_env, cwd=ROOT, check=True)
+    if subprocess.run(['pkg-config', '--exists', 'libavcodec', 'libavutil'], env=env, capture_output=True).returncode == 0:
+        return
+    work = Path(tempfile.mkdtemp(prefix='cliprelay-ffmpeg-', dir=deps.parent))
+    try:
+        archive = work / 'ffmpeg.tar.gz'
+        download_verified(FFMPEG_PIN['url'], FFMPEG_PIN['sha256'], archive)
+        src = extract_tarball(archive, work / 'src')
+        subprocess.run([
+            str(src / 'configure'),
+            f'--prefix={deps}',
+            '--cc=clang',
+            '--disable-all',
+            '--disable-autodetect',
+            '--disable-network',
+            '--disable-doc',
+            '--disable-programs',
+            '--disable-asm',
+            '--enable-avcodec',
+            '--enable-avutil',
+            '--enable-decoder=h264',
+            '--enable-static',
+            '--disable-shared',
+        ], env=env, cwd=src, check=True)
+        subprocess.run(['make', '-j4', 'install'], env=env, cwd=src, check=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    run('pkg-config', '--exists', 'libavcodec', 'libavutil')
 
 
 def build():
@@ -33,9 +103,9 @@ def build():
     def output(*args):
         return subprocess.check_output(args, env=env, cwd=ROOT, text=True).strip()
 
-    installed = subprocess.run(['brew', 'list', '--versions', 'ffmpeg'], env=env, capture_output=True)
-    if installed.returncode:
-        run('brew', 'install', 'ffmpeg')
+    deps = runner / 'cliprelay-fixture-deps'
+    deps.mkdir(parents=True, exist_ok=True)
+    ensure_ffmpeg(deps, env, run)
     common = target/'common'
     run('git', 'clone', '--no-checkout', upstream['commonRepository'], str(common))
     run('git', '-C', str(common), 'checkout', '--detach', upstream['commonCommit'])
@@ -62,7 +132,8 @@ def build():
     manifest = target/'fixture.json'
     manifest.write_text(json.dumps(receipt, indent=2)+'\n', encoding='utf-8')
     with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output_file:
-        for name, value in [('CLIPRELAY_PRIVACY_DECODE_FIXTURE', decoder),
+        for name, value in [('PKG_CONFIG_PATH', env['PKG_CONFIG_PATH']),
+                            ('CLIPRELAY_PRIVACY_DECODE_FIXTURE', decoder),
                             ('CLIPRELAY_PRIVACY_COLOR_FIXTURE', colors),
                             ('CLIPRELAY_PRIVACY_FIXTURE_RECEIPT', manifest)]:
             assert '\n' not in str(value) and '\r' not in str(value)

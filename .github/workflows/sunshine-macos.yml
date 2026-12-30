@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-26
+          - runner: macos-15
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
@@ -55,7 +55,18 @@ jobs:
       - name: Check the complete platform overlay before compiling dependencies
         run: python3 scripts/prepare_sunshine.py sunshine-source --check --macos-host
       - name: Install build tools
-        run: brew install cmake ninja pkgconf
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: |
+          missing=()
+          command -v cmake >/dev/null 2>&1 || missing+=(cmake)
+          command -v ninja >/dev/null 2>&1 || missing+=(ninja)
+          command -v pkg-config >/dev/null 2>&1 || missing+=(pkgconf)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            brew install "${missing[@]}"
+          fi
       - uses: actions/cache/restore@v4
         id: native-dependencies
         with:

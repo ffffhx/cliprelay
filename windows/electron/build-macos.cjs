@@ -244,6 +244,25 @@ async function build(){
       const minimumOS=execFileSync('/usr/libexec/PlistBuddy',['-c','Print :LSMinimumSystemVersion',path.join(app,'Contents/Info.plist')],{encoding:'utf8'}).trim();
       const nativeArchitecture=execFileSync(path.join(app,'Contents/MacOS/ClipRelay'),['-p','process.arch'],{encoding:'utf8',env:{...process.env,ELECTRON_RUN_AS_NODE:'1'}}).trim();
       if(nativeArchitecture!==architecture)throw new Error('Sealed application architecture mismatch');
+      const packagedApp=path.join(app,'Contents','Resources','app');
+      const aiCheck=JSON.parse(execFileSync(path.join(app,'Contents/MacOS/ClipRelay'),['-e',
+        'const path=require("node:path");const root=process.argv[1];'+
+        'const {AiController}=require(path.join(root,"ai-controller.cjs"));'+
+        'const {AiServer}=require(path.join(root,"ai-server.cjs"));'+
+        'const {silentOperations,executeSilent}=require(path.join(root,"ai-silent.cjs"));'+
+        'require(path.join(root,"ai-cli-leases.cjs"));'+
+        'require(path.join(root,"ai-pair.cjs"));'+
+        'require(path.join(root,"lifecycle.cjs"));'+
+        'console.log(JSON.stringify({hasSilent:typeof AiController.prototype.silent==="function",'+
+        'hasPair:typeof AiController.prototype.pair==="function",'+
+        'hasServer:typeof AiServer==="function",'+
+        'hasExecuteSilent:typeof executeSilent==="function",'+
+        'ops:[...silentOperations].sort()}));',
+        packagedApp],{encoding:'utf8',env:{...process.env,ELECTRON_RUN_AS_NODE:'1'}}).trim());
+      const expectedSilentOps=['capabilities','exec','file.hash','file.list','file.read','file.stat','file.write'];
+      if(!aiCheck.hasSilent||!aiCheck.hasPair||!aiCheck.hasServer||!aiCheck.hasExecuteSilent||JSON.stringify(aiCheck.ops)!==JSON.stringify(expectedSilentOps)){
+        throw new Error('Sealed macOS application missing AI silent-channel runtime modules');
+      }
       const zip=path.join(output,`ClipRelay-macOS-${architecture}-${version.versionName}.zip`);
       execFileSync('/usr/bin/ditto',['-c','-k','--sequesterRsrc','--keepParent',app,zip]);
       fs.writeFileSync(path.join(output,`app-bundle-${architecture}.json`),JSON.stringify({passed:true,architecture,version:version.versionName,

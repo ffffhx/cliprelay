@@ -341,3 +341,65 @@ test('every local require() in Windows Electron runtime files is covered by both
   assert.deepEqual(missingInManifest,[],`Local require() targets missing from windows-files.json: ${missingInManifest.join(', ')}`);
   assert.deepEqual(missingInSetup,[],`Local require() targets missing from windows/electron/setup.ps1: ${missingInSetup.join(', ')}`);
 });
+
+test('every local require() in macOS Electron runtime files is covered by build-macos.cjs',()=>{
+  const electronDir=path.join(__dirname,'../electron');
+  const macBuild=fs.readFileSync(path.join(electronDir,'build-macos.cjs'),'utf8');
+  assert.ok(
+    /fs\.cpSync\(path\.join\(__dirname,'mac'\),path\.join\(source,'mac'\),\{recursive:true\}\)/.test(macBuild),
+    'build-macos.cjs must copy windows/electron/mac recursively'
+  );
+  const topListMatch=macBuild.match(/for\(const file of \[([^\]]+)\]\)fs\.copyFileSync\(path\.join\(__dirname,file\),path\.join\(source,file\)\)/);
+  assert.ok(topListMatch,'build-macos.cjs must define the top-level runtime copy list');
+  const macTopFiles=[...topListMatch[1].matchAll(/'([^']+)'/g)].map(m=>m[1]);
+  for(const required of ['lifecycle.cjs','ai-server.cjs','ai-controller.cjs','ai-silent.cjs','ai-cli-leases.cjs','ai-pair.cjs']){
+    assert.ok(macTopFiles.includes(required),`build-macos.cjs must copy ${required}`);
+  }
+  const rendererMatch=macBuild.match(/for\(const file of \[([^\]]+)\]\)fs\.copyFileSync\(path\.join\(__dirname,'renderer',file\),path\.join\(source,'renderer',file\)\)/);
+  assert.ok(rendererMatch,'build-macos.cjs must define the renderer copy list');
+  const macRendererFiles=[...rendererMatch[1].matchAll(/'([^']+)'/g)].map(m=>`renderer/${m[1]}`);
+
+  const walk=dir=>{
+    const out=[];
+    for(const entry of fs.readdirSync(dir,{withFileTypes:true})){
+      const full=path.join(dir,entry.name);
+      if(entry.isDirectory())out.push(...walk(full));
+      else out.push(path.relative(electronDir,full).split(path.sep).join('/'));
+    }
+    return out;
+  };
+  const macDirFiles=walk(path.join(electronDir,'mac'));
+  const packagedSet=new Set(['main.js','package.json','package-lock.json',...macTopFiles,...macRendererFiles,...macDirFiles]);
+
+  for(const entry of [...macTopFiles,...macRendererFiles]){
+    assert.ok(fs.existsSync(path.join(electronDir,entry)),`build-macos.cjs copies missing file ${entry}`);
+  }
+
+  const filesToScan=[...packagedSet].filter(f=>/\.(cjs|js)$/.test(f)&&f!=='main.js').sort();
+  const localRequireRe=/\brequire\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+  const devOnlyRequires=new Set(['mac/main.cjs -> development-build.json','mac/main.cjs -> development.cjs']);
+  const missingOnDisk=[];
+  const missingInMacPackage=[];
+
+  for(const relFile of filesToScan){
+    const source=fs.readFileSync(path.join(electronDir,relFile),'utf8');
+    for(const match of source.matchAll(localRequireRe)){
+      const target=path.posix.normalize(path.posix.join(path.posix.dirname(relFile),match[1]));
+      if(devOnlyRequires.has(`${relFile} -> ${target}`))continue;
+      if(!fs.existsSync(path.join(electronDir,target)))missingOnDisk.push(`${relFile} -> ${target}`);
+      if(!packagedSet.has(target))missingInMacPackage.push(`${relFile} -> ${target}`);
+    }
+  }
+
+  assert.deepEqual(missingOnDisk,[],`macOS local require() targets missing on disk: ${missingOnDisk.join(', ')}`);
+  assert.deepEqual(missingInMacPackage,[],`macOS local require() targets missing from build-macos.cjs: ${missingInMacPackage.join(', ')}`);
+
+  // Confirm mac/main.cjs wires AiController + AiServer and AiServer exposes silentProtocol:1.
+  const macMain=fs.readFileSync(path.join(electronDir,'mac/main.cjs'),'utf8');
+  assert.ok(macMain.includes("require('../ai-controller.cjs')"),'mac/main.cjs must require ai-controller.cjs');
+  assert.ok(macMain.includes("require('../ai-server.cjs')"),'mac/main.cjs must require ai-server.cjs');
+  assert.ok(macMain.includes('new AiServer('),'mac/main.cjs must instantiate AiServer');
+  const aiServerSrc=fs.readFileSync(path.join(electronDir,'ai-server.cjs'),'utf8');
+  assert.ok(aiServerSrc.includes('silentProtocol:1'),'ai-server.cjs must advertise silentProtocol:1');
+  assert.ok(aiServerSrc.includes("message.method==='silent'"),'ai-server.cjs must handle silent RPC method');
+});
