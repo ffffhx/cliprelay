@@ -57,7 +57,7 @@ function Assert-ClipRelayPackage {
     $electron = Get-Content -LiteralPath (Join-Path $Directory 'electron/windows-files.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $required = @('install.ps1','install-support.ps1','cliprelay.ps1','start.ps1','uninstall.ps1','updates.ps1','update-client.cs','paired-relay.cs','cliprelay.ico','version.json',
         'desktop/ClipRelay.exe','desktop/icudtl.dat','desktop/resources/app/main.js','desktop/resources/app/device-directory.cjs',
-        'ai.ps1','desktop/resources/app/ai-mcp.cjs','desktop/resources/app/ai-server.cjs','desktop/resources/app/ai-controller.cjs','desktop/resources/app/ai-cli-leases.cjs',
+        'ai.ps1','desktop/resources/app/ai-mcp.cjs','desktop/resources/app/ai-server.cjs','desktop/resources/app/ai-controller.cjs','desktop/resources/app/ai-silent.cjs','desktop/resources/app/ai-cli-leases.cjs',
         'remote-desktop/files.json','remote-desktop/bin/ClipRelay.Remote.Service.exe','remote-desktop/bin/ClipRelay.Remote.Client.dll','remote-desktop/bin/cliprelay-network.exe',
         'electron/windows-files.json','remote-viewer/manifest.json','desktop-network/manifest.json')
     $required += @($hostManifest.serviceSources + $hostManifest.supportFiles | ForEach-Object { 'remote-desktop/' + $_ })

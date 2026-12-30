@@ -275,8 +275,69 @@ test('CLI socket disconnect propagates AbortSignal through AiServer -> AiControl
 });
 
 test('packaging manifests include ai-silent.cjs for both Windows and macOS',()=>{
-  const winManifest=JSON.parse(fs.readFileSync(path.join(__dirname,'../electron/windows-files.json'),'utf8'));
+  const electronDir=path.join(__dirname,'../electron');
+  const winManifest=JSON.parse(fs.readFileSync(path.join(electronDir,'windows-files.json'),'utf8'));
   assert.ok(winManifest.includes('ai-silent.cjs'),'windows-files.json must include ai-silent.cjs');
-  const macBuild=fs.readFileSync(path.join(__dirname,'../electron/build-macos.cjs'),'utf8');
+  const setupPs1=fs.readFileSync(path.join(electronDir,'setup.ps1'),'utf8');
+  const copyListMatch=setupPs1.match(/foreach\s*\(\s*\$name\s+in\s*@\(([^)]+)\)\s*\)/);
+  assert.ok(copyListMatch,'setup.ps1 must define the desktop\\resources\\app copy list');
+  const setupTopFiles=[...copyListMatch[1].matchAll(/'([^']+)'/g)].map(m=>m[1]);
+  assert.ok(setupTopFiles.includes('ai-silent.cjs'),'windows/electron/setup.ps1 must copy ai-silent.cjs into desktop\\resources\\app');
+  const installSupport=fs.readFileSync(path.join(__dirname,'../install-support.ps1'),'utf8');
+  assert.ok(installSupport.includes("'desktop/resources/app/ai-silent.cjs'"),'windows/install-support.ps1 must validate desktop/resources/app/ai-silent.cjs');
+  const macBuild=fs.readFileSync(path.join(electronDir,'build-macos.cjs'),'utf8');
   assert.ok(macBuild.includes('ai-silent.cjs'),'build-macos.cjs must copy ai-silent.cjs');
+});
+
+test('every local require() in Windows Electron runtime files is covered by both setup.ps1 and windows-files.json',()=>{
+  const electronDir=path.join(__dirname,'../electron');
+  const winManifest=JSON.parse(fs.readFileSync(path.join(electronDir,'windows-files.json'),'utf8'));
+  const winManifestSet=new Set(winManifest);
+  const setupPs1=fs.readFileSync(path.join(electronDir,'setup.ps1'),'utf8');
+  const copyListMatch=setupPs1.match(/foreach\s*\(\s*\$name\s+in\s*@\(([^)]+)\)\s*\)/);
+  assert.ok(copyListMatch,'setup.ps1 must define the top-level desktop\\resources\\app copy list');
+  const setupTopFiles=[...copyListMatch[1].matchAll(/'([^']+)'/g)].map(m=>m[1]);
+  assert.ok(
+    /Where-Object\s*\{\s*\$_\.StartsWith\('mac\/'\)\s*-or\s*\$_\.StartsWith\('renderer\/'\)\s*\}/.test(setupPs1),
+    'setup.ps1 must copy mac/ and renderer/ entries from windows-files.json'
+  );
+  const setupPackagedSet=new Set([
+    ...setupTopFiles,
+    ...winManifest.filter(entry=>entry.startsWith('mac/')||entry.startsWith('renderer/'))
+  ]);
+
+  // Every top-level file copied by setup.ps1 must also exist in windows-files.json and on disk.
+  for(const entry of setupTopFiles){
+    assert.ok(winManifestSet.has(entry),`setup.ps1 copies ${entry} but windows-files.json omits it`);
+    assert.ok(fs.existsSync(path.join(electronDir,entry)),`setup.ps1 copies missing file ${entry}`);
+  }
+
+  // Scan all top-level Windows Electron JS/CJS files (excluding macOS build-only helpers)
+  // plus every packaged mac/ JS/CJS file copied into desktop/resources/app.
+  const excludedTopFiles=new Set(['build-macos.cjs','network-artifact.cjs']);
+  const filesToScan=new Set([
+    ...fs.readdirSync(electronDir).filter(f=>/\.(cjs|js)$/.test(f)&&!excludedTopFiles.has(f)),
+    ...[...setupPackagedSet].filter(f=>/\.(cjs|js)$/.test(f))
+  ]);
+
+  const localRequireRe=/\brequire\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+  const darwinOnlyRequires=new Set(['main.js -> mac/main.cjs']);
+  const missingInSetup=[];
+  const missingInManifest=[];
+  const missingOnDisk=[];
+
+  for(const relFile of [...filesToScan].sort()){
+    const source=fs.readFileSync(path.join(electronDir,relFile),'utf8');
+    for(const match of source.matchAll(localRequireRe)){
+      const target=path.posix.normalize(path.posix.join(path.posix.dirname(relFile),match[1]));
+      if(darwinOnlyRequires.has(`${relFile} -> ${target}`))continue;
+      if(!fs.existsSync(path.join(electronDir,target)))missingOnDisk.push(`${relFile} -> ${target}`);
+      if(!winManifestSet.has(target))missingInManifest.push(`${relFile} -> ${target}`);
+      if(!setupPackagedSet.has(target))missingInSetup.push(`${relFile} -> ${target}`);
+    }
+  }
+
+  assert.deepEqual(missingOnDisk,[],`Local require() targets missing on disk: ${missingOnDisk.join(', ')}`);
+  assert.deepEqual(missingInManifest,[],`Local require() targets missing from windows-files.json: ${missingInManifest.join(', ')}`);
+  assert.deepEqual(missingInSetup,[],`Local require() targets missing from windows/electron/setup.ps1: ${missingInSetup.join(', ')}`);
 });
