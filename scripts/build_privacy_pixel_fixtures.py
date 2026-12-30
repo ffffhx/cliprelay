@@ -74,7 +74,7 @@ def ensure_ffmpeg(deps, env, run):
             '--disable-asm',
             '--enable-avcodec',
             '--enable-avutil',
-            '--enable-decoder=h264',
+            '--enable-decoder=h264,hevc',
             '--enable-static',
             '--disable-shared',
         ], env=env, cwd=src, check=True)
