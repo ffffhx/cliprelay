@@ -38,7 +38,7 @@ const bootstrap=()=>jsonRequest({address:'127.0.0.1',port:48792,path:'/v1/pair',
   headers:{'X-ClipRelay-Pairing-Feedback':'1'},body:{name:'Disposable installed pairing client',nonce:'a'.repeat(32),pin:'1234'},timeout:3000,limit:2048});
 async function main(){
   const cases=[];let stage='initial-state',rejectionFeedbackMs,agent,nativeCleanup,closing;
-  const initial=await request({action:'status'});assert.equal(initial.enabled,false,'Fresh CI installation must start disabled');
+  const initial=await request({action:'status'});assert.equal(initial.enabled,true,'Fresh CI installation must start enabled');
   try{
     stage='start';await request({action:'enable'});
     await until(()=>request({action:'status'}),value=>value.ready===true,65000);
@@ -167,4 +167,4 @@ async function main(){
     scope:'Real installed Windows SYSTEM service, helper pipe, native certificate pairing and packaged desktop consumer on a disposable CI runner. No video stream, real phone or GUI acceptance.'};
   fs.writeFileSync(reportPath,JSON.stringify(report,null,2)+'\n');process.stdout.write(JSON.stringify(report)+'\n');
 }
-main().catch(()=>{process.exitCode=1;});
+main().catch(error=>{process.stderr.write(JSON.stringify({stage:'main',error:error?.message||String(error),code:error?.code})+'\n');process.exitCode=1;});

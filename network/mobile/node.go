@@ -24,9 +24,34 @@ import (
 
 	"cliprelay/network/transport"
 	"tailscale.com/envknob"
+	"tailscale.com/net/tshttpproxy"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/logger"
 )
+
+var (
+	proxyBypassOnce sync.Once
+	proxyEnvKeys    = []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
+)
+
+// bypassSystemProxy ensures embedded tsnet control/DERP connections ignore
+// system or inherited HTTP proxy environment variables (e.g. Shadowrocket)
+// even when launched outside Electron.
+func bypassSystemProxy(controlHost string) {
+	for _, key := range proxyEnvKeys {
+		_ = os.Unsetenv(key)
+	}
+	noProxy := "*"
+	if controlHost != "" {
+		noProxy = controlHost + ",*"
+	}
+	_ = os.Setenv("NO_PROXY", noProxy)
+	_ = os.Setenv("no_proxy", noProxy)
+	proxyBypassOnce.Do(func() {
+		_ = tshttpproxy.SetProxyFunc(func(*url.URL) (*url.URL, error) { return nil, nil })
+	})
+	tshttpproxy.InvalidateCache()
+}
 
 var tcpPorts = []int{48784, 48789, 48791, 48792, 48810}
 var udpPorts = []int{48798, 48799, 48800}
@@ -80,6 +105,8 @@ func NewWithPort(dataDir, hostname, controlURL, authKey string, port int) (*Node
 			return nil, err
 		}
 	}
+	bypassSystemProxy(u.Hostname())
+	installFakeIPSafeDNS()
 	envknob.SetNoLogsNoSupport()
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
@@ -377,10 +404,19 @@ func (n *Node) bindPorts(bindIP, targetIP string, expose bool, localOffset int) 
 		addr := net.JoinHostPort(bindIP, fmt.Sprint(port+localOffset))
 		target := net.JoinHostPort(targetIP, fmt.Sprint(port))
 		listen := func() (net.PacketConn, error) {
+			var (
+				pc  net.PacketConn
+				err error
+			)
 			if expose {
-				return n.server.ListenPacket("udp4", addr)
+				pc, err = n.server.ListenPacket("udp4", addr)
+			} else {
+				pc, err = net.ListenPacket("udp4", addr)
 			}
-			return net.ListenPacket("udp4", addr)
+			if err == nil {
+				transport.ConfigureUDPBuffers(pc)
+			}
+			return pc, err
 		}
 		var pc net.PacketConn
 		pc, err = listen()

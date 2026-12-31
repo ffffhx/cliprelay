@@ -2,17 +2,59 @@
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const fault=code=>Object.assign(new Error(code),{code});
 const marker='.cliprelay-host.json';
+const DESKTOP_ENCODER_DEFAULTS=Object.freeze({
+  nvenc_preset:'4',
+  nvenc_twopass:'quarter_res',
+  nvenc_spatial_aq:'enabled',
+  qsv_preset:'medium',
+  qp:'20',
+  hevc_mode:'0',
+  av1_mode:'0',
+  fec_percentage:'10'
+});
+const ENCODER_VALIDATORS={
+  nvenc_preset:v=>/^[1-7]$/.test(v),
+  nvenc_twopass:v=>['disabled','quarter_res','full_res'].includes(v),
+  nvenc_spatial_aq:v=>['enabled','disabled'].includes(v),
+  qsv_preset:v=>['veryfast','faster','fast','medium','slow','slower','veryslow'].includes(v),
+  qp:v=>/^\d+$/.test(v) && Number(v)>=0 && Number(v)<=51,
+  hevc_mode:v=>/^[0-3]$/.test(v),
+  av1_mode:v=>/^[0-3]$/.test(v),
+  fec_percentage:v=>/^\d+$/.test(v) && Number(v)>=0 && Number(v)<=255
+};
+function parseEncoderOverrides(text){
+  const result={};
+  if(typeof text!=='string' || !text)return result;
+  for(const raw of text.split(/\r?\n/)){
+    const line=raw.replace(/#.*$/,'').trim();
+    if(!line)continue;
+    const eq=line.indexOf('=');
+    if(eq<=0)continue;
+    const key=line.slice(0,eq).trim(),value=line.slice(eq+1).trim();
+    if(Object.hasOwn(ENCODER_VALIDATORS,key) && ENCODER_VALIDATORS[key](value))result[key]=value;
+  }
+  return result;
+}
 function name(value){
   if(typeof value!=='string')throw fault('HOST_NAME_INVALID');
   return Array.from(value.replace(/[\x00-\x1f\x7f#=]/g,' ').trim()).slice(0,96).join('') || 'Mac';
 }
-function configuration(hostName,{requireEncryption=false}={}){
+function configuration(hostName,{requireEncryption=false,existingConfig='',overrides={}}={}){
   const encryptionMode=requireEncryption?2:0;
+  const parsed=parseEncoderOverrides(existingConfig);
+  const encoderLines=[];
+  for(const [key,fallback] of Object.entries(DESKTOP_ENCODER_DEFAULTS)){
+    const explicit=overrides && Object.hasOwn(overrides,key)?String(overrides[key]).trim():undefined;
+    const chosen=explicit!==undefined && ENCODER_VALIDATORS[key](explicit)?explicit:(parsed[key] ?? fallback);
+    encoderLines.push(`${key} = ${chosen}`);
+  }
   // Relative filenames are resolved by the validated native app-data root.
   // A user's home directory may contain spaces, Unicode or '#'.
   return [`sunshine_name = ClipRelay - ${name(hostName)}`,'port = 48789','origin_web_ui_allowed = pc',
     'system_tray = disabled','upnp = disabled','controller = disabled','min_log_level = 2',
-    `lan_encryption_mode = ${encryptionMode}`,`wan_encryption_mode = ${encryptionMode}`,'file_apps = apps.json','file_state = clients.json',
+    `lan_encryption_mode = ${encryptionMode}`,`wan_encryption_mode = ${encryptionMode}`,
+    ...encoderLines,
+    'file_apps = apps.json','file_state = clients.json',
     'credentials_file = credentials.json','pkey = cakey.pem','cert = cacert.pem','log_path = engine.log',''].join('\n');
 }
 function credentials(secret,salt=crypto.randomBytes(8).toString('hex')){
@@ -104,11 +146,15 @@ class HostState{
       // Native-managed keys, clients and logs must not redirect the next engine
       // launch through a link, or expose state through broader permissions.
       this.checkFiles();
+      let existingConfig='';
+      try{existingConfig=this.read('sunshine.conf',64*1024).toString('utf8');}
+      catch(error){if(error.code!=='ENOENT')throw error;}
+      const mergedConfig=configuration(hostName,{existingConfig});
       // The application owns these three settings files. Certificates and paired
       // clients are native-engine state and are never replaced by preparation.
       this.write('apps.json',JSON.stringify({env:{},apps:[{name:'Desktop'}]},null,2)+'\n');
       this.write('credentials.json',JSON.stringify(credentials(secret))+'\n');
-      this.write('sunshine.conf',config);
+      this.write('sunshine.conf',mergedConfig);
       this.id=owner.id;this.#secret=secret;
       return {protocol:1,id:this.id,prepared:true};
     }catch(error){
@@ -138,4 +184,4 @@ class HostState{
   }
   close(){this.closed=true;this.#secret=null;}
 }
-module.exports={HostState,configuration,credentials};
+module.exports={HostState,configuration,credentials,DESKTOP_ENCODER_DEFAULTS,parseEncoderOverrides};

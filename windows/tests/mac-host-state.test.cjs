@@ -16,6 +16,41 @@ test('host configuration contains only owned relative files and cannot inject ad
   for(const key of ['file_apps','file_state','credentials_file','pkey','cert','log_path'])assert.match(value,new RegExp('\\n'+key+' = [a-z.]+\\n'));
   assert.match(value,/lan_encryption_mode = 0/);assert.match(value,/wan_encryption_mode = 0/);assert.throws(()=>configuration({}));
 });
+
+test('generated sunshine.conf includes verified desktop-clarity encoder defaults and preserves valid user overrides',native,t=>{
+  const defaults=configuration('Desktop Mac');
+  for(const expected of ['nvenc_preset = 4','nvenc_twopass = quarter_res','nvenc_spatial_aq = enabled','qsv_preset = medium','qp = 20','hevc_mode = 0','av1_mode = 0','fec_percentage = 10']){
+    assert.match(defaults,new RegExp(`^${expected}$`,'m'));
+  }
+  const merged=configuration('Desktop Mac',{existingConfig:'nvenc_preset = 6\nqp = 18\nfec_percentage = 15\nupnp = enabled\nnvenc_twopass = invalid_val\n'});
+  assert.match(merged,/^nvenc_preset = 6$/m);
+  assert.match(merged,/^qp = 18$/m);
+  assert.match(merged,/^fec_percentage = 15$/m);
+  assert.match(merged,/^nvenc_twopass = quarter_res$/m);
+  assert.match(merged,/^upnp = disabled$/m);
+
+  const f=fixture(t);
+  f.state.prepare('Desktop Mac');
+  const confPath=path.join(f.directory,'sunshine.conf');
+  const initial=fs.readFileSync(confPath,'utf8');
+  assert.match(initial,/^nvenc_preset = 4$/m);
+  assert.match(initial,/^fec_percentage = 10$/m);
+  fs.writeFileSync(confPath,initial.replace('nvenc_preset = 4','nvenc_preset = 5').replace('qp = 20','qp = 22'),{mode:0o600});
+  f.state.prepare('Desktop Mac');
+  const after=fs.readFileSync(confPath,'utf8');
+  assert.match(after,/^nvenc_preset = 5$/m);
+  assert.match(after,/^qp = 22$/m);
+  assert.match(after,/^nvenc_twopass = quarter_res$/m);
+});
+
+test('Windows remote-service.cs emits matching desktop-clarity Sunshine config defaults and override preservation',()=>{
+  const cs=fs.readFileSync(path.join(__dirname,'../remote-desktop/remote-service.cs'),'utf8');
+  for(const [key,val] of [['nvenc_preset','4'],['nvenc_twopass','quarter_res'],['nvenc_spatial_aq','enabled'],['qsv_preset','medium'],['qp','20'],['hevc_mode','0'],['av1_mode','0'],['fec_percentage','10']]){
+    assert.ok(cs.includes(`"${key}", "${val}"`),`missing Windows Sunshine default ${key}=${val}`);
+  }
+  assert.ok(cs.includes('BuildEngineConfiguration('));
+  assert.ok(cs.includes('ValidEncoderOption('));
+});
 test('encrypted stream acceptance requires LAN and WAN encryption in the generated host config',()=>{
   const value=configuration('Fixture Mac',{requireEncryption:true});
   assert.deepEqual(value.split('\n').filter(line=>line.includes('_encryption_mode')),['lan_encryption_mode = 2','wan_encryption_mode = 2']);

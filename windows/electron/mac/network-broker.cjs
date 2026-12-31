@@ -48,12 +48,14 @@ function validate(action,value,deviceId){
   return {controlUrl:value.controlUrl,hostname:value.hostname,authKey:value.registered?'':value.authKey};
 }
 class BrokerClient{
-  constructor(credential,{endpoint=ENDPOINT,ca,timeout=12000}={}){
+  constructor(credential,{endpoint=ENDPOINT,ca,timeout=12000,maxSockets=2,keepAliveMsecs=15000}={}){
     this.id=credentialId(credential);this.credential=credential;this.timeout=timeout;this.ca=ca;
     let url;try{url=new URL(endpoint);}catch{throw fault('INVALID_BROKER');}
     if(url.protocol!=='https:' || url.username || url.password || url.search || url.hash || !/^(?:\/[a-zA-Z0-9_-]+)*\/?$/.test(url.pathname) || endpoint.length>2048)throw fault('INVALID_BROKER');
     this.endpoint=url.href.replace(/\/$/,'');
+    this.agent=new https.Agent({keepAlive:true,keepAliveMsecs,maxSockets,maxFreeSockets:maxSockets,maxCachedSessions:16,ca:this.ca,proxyEnv:{}});
   }
+  close(){this.agent?.destroy();}
   async request(action,data={},signal){
     if(!['claim','status','enroll','directory','connect-device'].includes(action))throw fault('INVALID_BROKER_ACTION');
     if(action==='claim' && (!data || Object.keys(data).length!==2 || !/^[0-9]{8}$/.test(data.code) || !name(data.name)))throw fault('INVALID_PAIRING_CODE');
@@ -63,12 +65,11 @@ class BrokerClient{
     const body=Buffer.from(JSON.stringify(data));if(body.length>4096)throw fault('INVALID_BROKER_ACTION');
     const value=await new Promise((resolve,reject)=>{
       let request,timer,done=false;
-      const agent=new https.Agent({keepAlive:false,maxSockets:1,maxCachedSessions:0,proxyEnv:{}});
-      const finish=(code,value)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);request?.destroy();agent.destroy();code?reject(fault(code)):resolve(value);};
+      const finish=(code,value)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);if(code)request?.destroy();code?reject(fault(code)):resolve(value);};
       const abort=()=>finish('CANCELLED');
       try{
         const url=new URL(this.endpoint+'/v1/'+({claim:'claims','connect-device':'directory/claim'}[action]||action));
-        request=https.request(url,{method:['status','directory'].includes(action)?'GET':'POST',agent,minVersion:'TLSv1.2',ca:this.ca,
+        request=https.request(url,{method:['status','directory'].includes(action)?'GET':'POST',agent:this.agent,minVersion:'TLSv1.2',ca:this.ca,
           maxHeaderSize:16384,headers:{Authorization:'Bearer '+this.credential,'Content-Type':'application/json','Content-Length':body.length}},response=>{
           if(!(action==='connect-device'?[200,201].includes(response.statusCode):response.statusCode===(action==='claim'?201:200))){
             const status=response.statusCode;

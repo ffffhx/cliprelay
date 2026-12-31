@@ -6,7 +6,12 @@ package com.limelight.nvstream;
 public final class AdaptiveBitrateController {
     public static final long WARMUP_MS = 10_000;
     public static final long LOWER_INTERVAL_MS = 30_000;
-    public static final long RECOVERY_MS = 180_000;
+    public static final long RECOVERY_MS = 25_000;
+    public static final long INITIAL_RECOVERY_BACKOFF_MS = 60_000;
+    public static final long MAX_RECOVERY_BACKOFF_MS = 120_000;
+    public static final int DESKTOP_1080P_FLOOR_KBPS = 3_000;
+    public static final int HD_720P_FLOOR_KBPS = 1_500;
+    public static final int LOW_RES_FLOOR_KBPS = 1_000;
     private final int ceilingKbps;
     private final int floorKbps;
     private int bitrateKbps;
@@ -17,7 +22,7 @@ public final class AdaptiveBitrateController {
     private int baselineRttMs = -1;
     private int previousProbeKbps;
     private long increaseAllowedAt;
-    private long recoveryBackoffMs = 600_000;
+    private long recoveryBackoffMs = INITIAL_RECOVERY_BACKOFF_MS;
 
     /** Immutable sample published by the video receive thread, independent of the stats overlay. */
     public static final class Sample {
@@ -36,9 +41,22 @@ public final class AdaptiveBitrateController {
     }
 
     public AdaptiveBitrateController(int initialKbps, int ceilingKbps) {
+        this(initialKbps, ceilingKbps, inferHeightForFloor(initialKbps, ceilingKbps));
+    }
+
+    public AdaptiveBitrateController(int initialKbps, int ceilingKbps, int streamHeight) {
         this.ceilingKbps = Math.max(500, Math.min(150_000, ceilingKbps));
-        floorKbps = Math.min(1_000, Math.min(this.ceilingKbps, Math.max(500, initialKbps)));
+        int targetFloor = streamHeight >= 1080 ? DESKTOP_1080P_FLOOR_KBPS
+                : streamHeight >= 720 ? HD_720P_FLOOR_KBPS
+                : LOW_RES_FLOOR_KBPS;
+        floorKbps = Math.min(targetFloor, Math.min(this.ceilingKbps, Math.max(500, initialKbps)));
         bitrateKbps = Math.max(floorKbps, Math.min(initialKbps, this.ceilingKbps));
+    }
+
+    private static int inferHeightForFloor(int initialKbps, int ceilingKbps) {
+        if (initialKbps >= 8_000 || ceilingKbps >= 10_000) return 1080;
+        if (initialKbps >= 4_000) return 720;
+        return 480;
     }
 
     public int getBitrateKbps() { return bitrateKbps; }
@@ -88,14 +106,18 @@ public final class AdaptiveBitrateController {
         long duration = Math.min(1_500, sample.durationMs);
         poorMs = loss >= 0.03 ? poorMs + duration : 0;
         severeMs = loss >= 0.15 ? severeMs + duration : 0;
-        // Payload bytes exclude FEC/transport overhead. Only sustained use of
-        // the current budget justifies probing higher: a static 0.4 Mbps desktop
-        // is application-limited, not evidence that a faster network is available.
+        // Payload bytes exclude FEC/transport overhead. Only active use of the
+        // current budget adds recovery credit, while clean static low-throughput
+        // desktop seconds pause/preserve healthyMs instead of resetting it to 0.
         double receivedKbps = sample.receivedVideoBytes * 8.0 / sample.durationMs;
         boolean loaded = receivedKbps >= bitrateKbps * 0.55;
         boolean healthyRtt = sample.rttMs >= 0 &&
                 sample.rttMs <= baselineRttMs + Math.max(20, baselineRttMs / 4);
-        healthyMs = loaded && loss <= 0.003 && healthyRtt ? healthyMs + duration : 0;
+        if (loss > 0.003 || !healthyRtt) {
+            healthyMs = 0;
+        } else if (loaded) {
+            healthyMs += duration;
+        }
         // High absolute RTT alone isn't congestion. A sustained increase from
         // this route's baseline while video is flowing can indicate queueing.
         boolean queued = loaded && baselineRttMs >= 0 &&
@@ -108,14 +130,17 @@ public final class AdaptiveBitrateController {
             if (previousProbeKbps > 0) {
                 target = Math.min(target, previousProbeKbps);
                 increaseAllowedAt = nowMs + recoveryBackoffMs;
-                recoveryBackoffMs = Math.min(1_800_000, recoveryBackoffMs * 2);
+                recoveryBackoffMs = Math.min(MAX_RECOVERY_BACKOFF_MS, recoveryBackoffMs * 2);
             }
             previousProbeKbps = 0;
             return change(Math.max(floorKbps, target), nowMs);
         }
         // Validate a probe under real load, never just because time has passed
         // while the user is reading a static page.
-        if (previousProbeKbps > 0 && healthyMs >= 15_000) previousProbeKbps = 0;
+        if (previousProbeKbps > 0 && healthyMs >= 15_000) {
+            previousProbeKbps = 0;
+            recoveryBackoffMs = INITIAL_RECOVERY_BACKOFF_MS;
+        }
         if (previousProbeKbps == 0 && bitrateKbps < ceilingKbps && healthyMs >= RECOVERY_MS &&
                 nowMs >= increaseAllowedAt && nowMs - lastChangeAt >= RECOVERY_MS) {
             previousProbeKbps = bitrateKbps;

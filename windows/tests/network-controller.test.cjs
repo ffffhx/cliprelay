@@ -62,7 +62,22 @@ test('broker uses verified HTTPS, binds replies to credential identity and never
 test('broker abort closes a stalled response and response bodies cannot become public errors',async()=>{
   let stalled=true;const server=https.createServer({key:identities.broker.key,cert:identities.broker.cert},(req,res)=>{if(stalled)return;res.writeHead(401);res.end('{"error":"private-enrollment-provider-detail"}');});
   const port=await listen(server),client=new BrokerClient(token(),{endpoint:'https://127.0.0.1:'+port,ca:identities.brokerRoot.cert,timeout:100});
-  try{await assert.rejects(client.request('status'),{code:'BROKER_UNAVAILABLE'});const abort=new AbortController(),request=client.request('status',{},abort.signal);abort.abort();await assert.rejects(request,{code:'CANCELLED'});stalled=false;await assert.rejects(client.request('status'),{code:'NETWORK_REVOKED',message:'NETWORK_REVOKED'});}finally{await close(server);}
+  try{await assert.rejects(client.request('status'),{code:'BROKER_UNAVAILABLE'});const abort=new AbortController(),request=client.request('status',{},abort.signal);abort.abort();await assert.rejects(request,{code:'CANCELLED'});stalled=false;await assert.rejects(client.request('status'),{code:'NETWORK_REVOKED',message:'NETWORK_REVOKED'});}finally{client.close?.();await close(server);}
+});
+
+test('broker reuses keep-alive HTTPS connections across sequential status polls',async()=>{
+  const credential=token(),id=credentialId(credential);let connections=0,requests=0;
+  const server=https.createServer({key:identities.broker.key,cert:identities.broker.cert},(req,res)=>{
+    requests++;res.end(JSON.stringify({id,name:'Desktop',state:'approved',peers:[peer],reauthorize:false}));
+  });
+  server.on('secureConnection',()=>{connections++;});
+  const port=await listen(server),client=new BrokerClient(credential,{endpoint:'https://127.0.0.1:'+port+'/network',ca:identities.brokerRoot.cert});
+  try{
+    assert.equal(client.agent.keepAlive,true);
+    for(let i=0;i<4;i++)assert.equal((await client.request('status')).peers[0].id,peer.id);
+    assert.equal(requests,4);
+    assert.equal(connections,1);
+  }finally{client.close?.();await close(server);}
 });
 
 test('catalog encrypts credentials, reloads exact identity and preserves old state after write failure',t=>{

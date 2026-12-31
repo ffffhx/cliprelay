@@ -3,7 +3,7 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto');
 const {spawn}=require('node:child_process');
 const {once}=require('node:events');
-const {NetworkChannel,initialization,executable}=require('../electron/mac/network-channel.cjs');
+const {NetworkChannel,initialization,executable,helperEnv,PROXY_ENV_KEYS}=require('../electron/mac/network-channel.cjs');
 const enrollment=()=>({controlUrl:'https://127.0.0.1:9',hostname:'cr-012345678901234567890123',authKey:'private-fixture-enrollment',peerIP:'100.64.0.2'});
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(check){for(let i=0;i<200;i++){if(check())return;await delay(10);}throw new Error('fixture deadline');}
@@ -28,6 +28,12 @@ process.stdin.on('data',chunk=>{
       const reply=status(true);process.stdout.write(reply.slice(0,7));setTimeout(()=>process.stdout.write(reply.slice(7)),10);
     }else if(value.action==='status'){
       if(mode==='no-heartbeat' || mode==='stubborn')continue;
+      if(mode==='flaky-twice'){
+        globalThis.__polls=(globalThis.__polls||0)+1;
+        if(globalThis.__polls<=2)continue;
+        process.stdout.write(status(true,32000,'direct'));
+        continue;
+      }
       if(mode==='port-change')process.stdout.write(status(true,32001));
       else if(mode==='route-loss')process.stdout.write(status(false,32000));
       else process.stdout.write(status(true,32000,'relay'));
@@ -76,7 +82,9 @@ test('real child receives pipe-only credentials, fragmented replies work and own
   assert.equal(route.overlay,true);assert.ok(route.routeId);assert.equal(f.manager.snapshot().phase,'ready');
   await until(()=>f.manager.snapshot().path==='relay');assert.equal(f.manager.snapshot().route.routeId,route.routeId);
   assert.deepEqual(f.calls[0].args,['--state-dir',path.join(f.root,'node')]);
-  assert.equal(f.calls[0].options.env,undefined);assert.equal(f.calls[0].options.shell,false);assert.equal(f.calls[0].options.windowsHide,true);
+  assert.equal(typeof f.calls[0].options.env,'object');
+  for(const key of PROXY_ENV_KEYS)assert.equal(f.calls[0].options.env[key],undefined);
+  assert.equal(f.calls[0].options.shell,false);assert.equal(f.calls[0].options.windowsHide,true);
   assert.ok(!JSON.stringify(f.updates).includes(enrollment().authKey));assert.deepEqual(fs.readdirSync(path.join(f.root,'node')),[]);
   const closing=f.manager.stop();assert.equal(f.manager.snapshot().route,null);await closing;
   assert.equal(f.children[0].exitCode,0);assert.equal(f.manager.snapshot().phase,'idle');
@@ -116,6 +124,26 @@ test('missing heartbeat terminates an unresponsive helper without leaving a rout
   const f=setup(t,'stubborn');await f.manager.start(enrollment());
   await until(()=>f.manager.snapshot().error==='NETWORK_TIMEOUT');assert.equal(f.manager.snapshot().route,null);
   await f.manager.stop();assert.ok(f.children[0].signalCode || f.children[0].exitCode!==0);
+});
+
+test('proxy env vars are stripped when spawning cliprelay-client-network while unrelated vars remain',async t=>{
+  const parentEnv={PATH:'/usr/bin',CUSTOM_KEEP:'ok',HTTP_PROXY:'http://127.0.0.1:1082',HTTPS_PROXY:'http://127.0.0.1:1082',ALL_PROXY:'socks5://127.0.0.1:1082',http_proxy:'http://127.0.0.1:1082',https_proxy:'http://127.0.0.1:1082',all_proxy:'socks5://127.0.0.1:1082'};
+  const cleaned=helperEnv(parentEnv);
+  for(const key of PROXY_ENV_KEYS)assert.equal(Object.hasOwn(cleaned,key),false);
+  assert.equal(cleaned.CUSTOM_KEEP,'ok');
+  const f=setup(t,'normal',{parentEnv});
+  await f.manager.start(enrollment());
+  for(const key of PROXY_ENV_KEYS)assert.equal(Object.hasOwn(f.calls[0].options.env,key),false);
+  assert.equal(f.calls[0].options.env.CUSTOM_KEEP,'ok');
+});
+
+test('up to two consecutive missed status polls keep the helper and route alive and reset on healthy reply',async t=>{
+  const f=setup(t,'flaky-twice',{pollMs:30,responseMs:80,maxMissedPolls:3});
+  const route=await f.manager.start(enrollment());
+  await until(()=>f.manager.snapshot().path==='direct');
+  assert.equal(f.manager.snapshot().phase,'ready');
+  assert.equal(f.manager.snapshot().route.routeId,route.routeId);
+  assert.equal(f.children.length,1);
 });
 
 test('startup deadline bounds a helper that never reports readiness',async t=>{

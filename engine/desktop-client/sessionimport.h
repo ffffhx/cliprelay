@@ -14,6 +14,9 @@ struct Session {
     QByteArray certificate, privateKey;
     QSslCertificate hostCertificate;
     int width = 1920, height = 1080, fps = 60, bitrate = 12000;
+    QString videoCodec = QStringLiteral("auto");
+    bool yuv444 = false;
+    bool gameOptimizations = false;
     bool fullscreen = false;
     bool overlay = false;
     bool telemetry = false;

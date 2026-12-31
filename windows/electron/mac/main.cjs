@@ -192,7 +192,9 @@ async function start(){
   network=new NetworkController({catalog:new NetworkCatalog(path.join(directory,'network'),safeStorage),store:base,directory:path.join(__dirname,'network-helper'),localName,
     canPair:()=>!paired?.pairController,onUpdate:()=>{paired?.reconcileRoutes();viewer?.reconcile();files?.reconcile();terminal?.reconcile();wake?.reconcile();clipboardSync?.reconcile();if(tray)menu();}});
   const store=new RoutedStore(base,id=>network.route(id),id=>network.streamPolicy(id));
-  viewer=new StreamViewer({directory:path.join(__dirname,'stream-viewer'),store,onUpdate:()=>{bitrate?.reconcile();displays?.reconcile();privacy?.reconcile();audioMute?.reconcile();sessionLock?.reconcile();clipboardSync?.reconcile();}});
+  viewer=new StreamViewer({directory:path.join(__dirname,'stream-viewer'),store,
+    requestLiveBitrate:budgetKbps=>{const snap=bitrate?.snapshot();if(!snap?.canApply)return false;bitrate.apply({viewId:snap.viewId,budgetKbps});return true;},
+    onUpdate:()=>{bitrate?.reconcile();displays?.reconcile();privacy?.reconcile();audioMute?.reconcile();sessionLock?.reconcile();clipboardSync?.reconcile();}});
   bitrate=new BitrateController({store,viewer});
   displays=new DisplayController({store,viewer});
   privacy=new PrivacyController({store,viewer});

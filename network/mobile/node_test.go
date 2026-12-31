@@ -2,8 +2,13 @@ package mobile
 
 import (
 	"encoding/json"
+	"net/http"
+	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"tailscale.com/net/tshttpproxy"
 )
 
 func TestRequiresExplicitHTTPSCoordinator(t *testing.T) {
@@ -88,5 +93,41 @@ func TestAndroidInterfaceValidation(t *testing.T) {
 	}
 	if err := SetInterfaces(`[{"index":2,"mtu":1500,"name":"wlan0","addresses":["broken"]}]`); err == nil {
 		t.Fatal("accepted malformed address")
+	}
+}
+
+func TestBypassSystemProxyIgnoresProxyEnv(t *testing.T) {
+	for _, key := range proxyEnvKeys {
+		t.Setenv(key, "http://127.0.0.1:1082")
+	}
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	n, err := New(t.TempDir(), "test", "https://124-221-36-36.anyip.dev:8443", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	for _, key := range proxyEnvKeys {
+		if got := os.Getenv(key); got != "" {
+			t.Fatalf("%s was not cleared: %q", key, got)
+		}
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		got := os.Getenv(key)
+		if !strings.Contains(got, "124-221-36-36.anyip.dev") || !strings.Contains(got, "*") {
+			t.Fatalf("%s = %q, expected control host and *", key, got)
+		}
+	}
+	for _, target := range []string{"https://124-221-36-36.anyip.dev:8443/key", "https://derp.cliprelay.invalid/derp"} {
+		req, err := http.NewRequest("GET", target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyURL, err := tshttpproxy.ProxyFromEnvironment(req)
+		if err != nil || proxyURL != nil {
+			t.Fatalf("tshttpproxy.ProxyFromEnvironment(%s) = %v, %v; want nil, nil", target, proxyURL, err)
+		}
 	}
 }
