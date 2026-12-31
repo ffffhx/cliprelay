@@ -70,6 +70,7 @@ class NetworkController{
       if(status.id!==record.deviceId || status.state!=='approved' || status.peers.length!==1 || status.peers[0].id!==record.peerId)throw fault('NETWORK_PEER_CHANGED');
       return status.peers[0];
     };
+    try{
     while(!signal.aborted){
       let current;
       try{
@@ -113,6 +114,7 @@ class NetworkController{
       }
       await wait(this.retryMs,signal);
     }
+    }finally{client.close?.();}
   }
   job(operation){
     if(this.closed || !this.available)throw fault('NETWORK_UNAVAILABLE');

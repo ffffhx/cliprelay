@@ -4,8 +4,15 @@ const {spawn}=require('node:child_process');
 const {fault}=require('./paired-transport.cjs');
 
 const helperErrors=new Set(['INVALID_INITIALIZATION','INITIALIZATION_TIMEOUT','NODE_UNAVAILABLE','INVALID_PEER','CONNECTION_FAILED','INVALID_COMMAND']);
+const PROXY_ENV_KEYS=Object.freeze(['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy']);
 const keys=(value,expected)=>value && typeof value==='object' && !Array.isArray(value) &&
   Object.keys(value).length===expected.length && expected.every(key=>Object.hasOwn(value,key));
+
+function helperEnv(parent=process.env){
+  const env={...parent};
+  for(const key of PROXY_ENV_KEYS)delete env[key];
+  return env;
+}
 
 function initialization(value){
   if(!keys(value,['controlUrl','hostname','authKey','peerIP']) || typeof value.controlUrl!=='string' ||
@@ -54,9 +61,9 @@ function privateDirectory(directory){
 // ready means the helper's local listeners exist, not that the peer is online.
 // A route is transient; never persist its port or pass enrollment to renderers.
 class NetworkChannel{
-  constructor({directory,stateDirectory,onUpdate=()=>{},spawnProcess=spawn,resolveExecutable=executable,
-               startupMs=30000,pollMs=2000,responseMs=5000,shutdownMs=8000}){
-    Object.assign(this,{directory,stateDirectory,onUpdate,spawnProcess,resolveExecutable,startupMs,pollMs,responseMs,shutdownMs});
+  constructor({directory,stateDirectory,onUpdate=()=>{},spawnProcess=spawn,resolveExecutable=executable,parentEnv,
+               startupMs=30000,pollMs=2000,responseMs=5000,maxMissedPolls=3,shutdownMs=8000}){
+    Object.assign(this,{directory,stateDirectory,onUpdate,spawnProcess,resolveExecutable,parentEnv,startupMs,pollMs,responseMs,maxMissedPolls,shutdownMs});
     this.phase='idle';this.error='';this.current=null;this.route=null;this.path='connecting';
   }
   snapshot(){return {phase:this.phase,error:this.error,path:this.path,route:this.route?{...this.route}:null};}
@@ -71,7 +78,7 @@ class NetworkChannel{
     const started=new Promise((yes,no)=>{resolve=yes;reject=no;});
     const ending=new Promise(yes=>{closed=yes;});
     const record={child:null,buffer:Buffer.alloc(0),bytes,resolve,reject,closed,ending,settled:false,stopping:false,
-      routeId:crypto.randomUUID(),signal,abort:()=>this.stop(),timers:[],poll:null,response:null,port:0};
+      routeId:crypto.randomUUID(),signal,abort:()=>this.stop(),timers:[],poll:null,response:null,missedPolls:0,port:0};
     this.current=record;this.phase='starting';this.error='';this.route=null;this.path='connecting';
     const settle=(error,route)=>{if(record.settled)return;record.settled=true;error?record.reject(fault(error)):record.resolve(route);};
     record.settle=settle;
@@ -89,7 +96,7 @@ class NetworkChannel{
     };
     record.fail=fail;
     try{
-      const child=this.spawnProcess(file,['--state-dir',this.stateDirectory],{cwd:path.dirname(file),windowsHide:true,shell:false,stdio:['pipe','pipe','ignore']});
+      const child=this.spawnProcess(file,['--state-dir',this.stateDirectory],{cwd:path.dirname(file),env:helperEnv(this.parentEnv || process.env),windowsHide:true,shell:false,stdio:['pipe','pipe','ignore']});
       record.child=child;
       child.on('error',()=>fail('NETWORK_UNAVAILABLE'));
       child.once('close',()=>{
@@ -134,7 +141,7 @@ class NetworkChannel{
       if(record.port && (!message.ready || message.port!==record.port)){
         record.fail('NETWORK_ROUTE_LOST');return;
       }
-      clearTimeout(record.response);record.response=null;
+      clearTimeout(record.response);record.response=null;record.missedPolls=0;
       if(message.ready){
         if(!record.port){
           record.port=message.port;clearTimeout(record.timers[0]);
@@ -149,7 +156,12 @@ class NetworkChannel{
   }
   poll(record){
     if(this.current!==record || record.stopping || record.response)return;
-    record.response=setTimeout(()=>record.fail('NETWORK_TIMEOUT'),this.responseMs);
+    record.response=setTimeout(()=>{
+      if(this.current!==record || record.stopping)return;
+      record.response=null;
+      record.missedPolls++;
+      if(record.missedPolls>=this.maxMissedPolls)record.fail('NETWORK_TIMEOUT');
+    },this.responseMs);
     record.child.stdin.write('{"action":"status"}\n',error=>{if(error)record.fail('NETWORK_CLOSED');});
   }
   shutdown(record){
@@ -173,4 +185,4 @@ class NetworkChannel{
     this.phase='idle';this.error='';this.route=null;this.path='connecting';this.changed();return Promise.resolve();
   }
 }
-module.exports={NetworkChannel,initialization,executable};
+module.exports={NetworkChannel,initialization,executable,helperEnv,PROXY_ENV_KEYS};

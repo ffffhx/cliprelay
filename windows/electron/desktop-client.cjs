@@ -29,7 +29,9 @@ class DesktopClient {
     this.network=new NetworkController({catalog:new NetworkCatalog(path.join(directory,'network'),safeStorage),store:base,directory:path.join(root,'desktop-network'),localName,
       canPair:()=>!this.paired?.pairController,onUpdate:()=>{this.paired?.reconcileRoutes();this.viewer?.reconcile();this.files?.reconcile();this.terminal?.reconcile();this.wake?.reconcile();this.clipboardSync?.reconcile();}});
     const store=new RoutedStore(base,id=>this.network.route(id),id=>this.network.streamPolicy(id));
-    this.viewer=new StreamViewer({directory:path.join(root,'remote-viewer'),store,onUpdate:()=>{this.bitrate?.reconcile();this.displays?.reconcile();this.privacy?.reconcile();this.audioMute?.reconcile();this.sessionLock?.reconcile();this.clipboardSync?.reconcile();}});
+    this.viewer=new StreamViewer({directory:path.join(root,'remote-viewer'),store,
+      requestLiveBitrate:budgetKbps=>{const snap=this.bitrate?.snapshot();if(!snap?.canApply)return false;this.bitrate.apply({viewId:snap.viewId,budgetKbps});return true;},
+      onUpdate:()=>{this.bitrate?.reconcile();this.displays?.reconcile();this.privacy?.reconcile();this.audioMute?.reconcile();this.sessionLock?.reconcile();this.clipboardSync?.reconcile();}});
     this.bitrate=new BitrateController({store,viewer:this.viewer});
     this.displays=new DisplayController({store,viewer:this.viewer});
     this.privacy=new PrivacyController({store,viewer:this.viewer});

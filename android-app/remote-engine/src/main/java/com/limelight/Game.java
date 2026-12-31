@@ -313,7 +313,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             adaptiveBitrate = retained != null && retained.policy != null &&
                     retained.policy.getCeilingKbps() == dataPolicy.getCeilingKbps() ? retained.policy :
                     new com.limelight.nvstream.AdaptiveBitrateController(
-                            dataPolicy.getInitialBitrateKbps(), dataPolicy.getCeilingKbps());
+                            dataPolicy.getInitialBitrateKbps(), dataPolicy.getCeilingKbps(), prefConfig.height);
         }
         rateWasAdjusted = retained != null && retained.adjusting;
         networkBudgetNotice = retained != null && retained.networkBudgetNotice;
@@ -2831,7 +2831,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 adaptiveBitrate = new com.limelight.nvstream.AdaptiveBitrateController(
                         type == com.limelight.nvstream.CellularDataPolicy.NetworkType.UNKNOWN ?
                                 Math.min(currentBitrate(), dataPolicy.getInitialBitrateKbps()) : dataPolicy.getInitialBitrateKbps(),
-                        dataPolicy.getCeilingKbps());
+                        dataPolicy.getCeilingKbps(), prefConfig.height);
                 if (connected) adaptiveBitrate.onConnected(SystemClock.uptimeMillis());
             }
             networkBudgetNotice |= oldCeiling != dataPolicy.getCeilingKbps();

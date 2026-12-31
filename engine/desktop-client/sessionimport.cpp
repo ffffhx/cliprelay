@@ -171,6 +171,9 @@ bool parse(const QByteArray& bytes, Session& result) {
     if (o.contains("telemetry")) keys.insert("telemetry");
     if (o.contains("statistics")) keys.insert("statistics");
     if (o.contains("inputEpochs")) keys.insert("inputEpochs");
+    if (o.contains("videoCodec")) keys.insert("videoCodec");
+    if (o.contains("yuv444")) keys.insert("yuv444");
+    if (o.contains("gameOptimizations")) keys.insert("gameOptimizations");
     const auto actualKeys = o.keys();
     if (QSet<QString>(actualKeys.cbegin(), actualKeys.cend()) != keys) return false;
     Session candidate;
@@ -183,6 +186,18 @@ bool parse(const QByteArray& bytes, Session& result) {
         !o.value("fullscreen").isBool()) return false;
     candidate.port = static_cast<quint16>(port);
     candidate.fullscreen = o.value("fullscreen").toBool();
+    if (o.contains("videoCodec")) {
+        if (!o.value("videoCodec").isString()) return false;
+        candidate.videoCodec = o.value("videoCodec").toString();
+        if (candidate.videoCodec != QStringLiteral("auto") &&
+            candidate.videoCodec != QStringLiteral("hevc") &&
+            candidate.videoCodec != QStringLiteral("av1") &&
+            candidate.videoCodec != QStringLiteral("h264")) return false;
+    }
+    if (o.contains("yuv444") && !o.value("yuv444").isBool()) return false;
+    candidate.yuv444 = o.value("yuv444").toBool(false);
+    if (o.contains("gameOptimizations") && !o.value("gameOptimizations").isBool()) return false;
+    candidate.gameOptimizations = o.value("gameOptimizations").toBool(false);
     if (o.contains("telemetry") && !o.value("telemetry").isBool()) return false;
     candidate.telemetry = o.value("telemetry").toBool(false);
     if (o.contains("statistics") && !o.value("statistics").isBool()) return false;

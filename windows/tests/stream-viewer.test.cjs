@@ -3,7 +3,7 @@ const test=require('node:test'),assert=require('node:assert/strict'),crypto=requ
 const {spawn}=require('node:child_process');
 const {once}=require('node:events');
 const {identities}=require('./mac-pairing-fixture.cjs');
-const {StreamViewer,envelope,executable}=require('../electron/mac/stream-viewer.cjs');
+const {StreamViewer,WeakNetworkController,envelope,executable,sanitizeStderrLine}=require('../electron/mac/stream-viewer.cjs');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const host=()=>({id:crypto.createHash('sha256').update(new crypto.X509Certificate(identities.host.cert).raw).digest('hex'),name:'Fixture PC',enabled:true,address:'127.0.0.1',port:48789,clientId:'a'.repeat(32),certificate:identities.host.cert});
 function store(){return {data:{legacySelected:false},host:host(),selected(){return {...this.host};},async identity(){return identities.client;}};}
@@ -230,4 +230,83 @@ test('only a current session can retain a confirmed live bitrate for automatic r
   const original=f.viewer.currentSession();assert.equal(f.viewer.acceptBitrate({},6000),false);assert.equal(f.viewer.acceptBitrate(original,6000),true);
   f.child.send({version:1,event:'ended',reason:'network'});await until(()=>f.children.length===2&&f.viewer.phase==='running');
   assert.equal(f.messages[1].bitrate,6000);assert.equal(f.viewer.acceptBitrate(original,2000),false);
+});
+
+test('desktop text-clarity options validate strictly and gate on native video-options-v1 capability',()=>{
+  const opts={width:2560,height:1440,fps:30,bitrate:14000,videoCodec:'hevc',yuv444:true,gameOptimizations:false};
+  // Without video-options-v1 capability, omit extended keys so un-rebuilt binaries do not reject the envelope.
+  const fallbackPayload=JSON.parse(envelope(host(),identities.client,opts,false,false,false,false).subarray(4));
+  assert.equal(fallbackPayload.width,2560);assert.equal(fallbackPayload.fps,30);assert.equal(fallbackPayload.bitrate,14000);
+  assert.equal(fallbackPayload.videoCodec,undefined);assert.equal(fallbackPayload.yuv444,undefined);assert.equal(fallbackPayload.gameOptimizations,undefined);
+  // With video-options-v1 capability, forward all validated video options.
+  const nativePayload=JSON.parse(envelope(host(),identities.client,opts,false,false,false,true).subarray(4));
+  assert.equal(nativePayload.videoCodec,'hevc');assert.equal(nativePayload.yuv444,true);assert.equal(nativePayload.gameOptimizations,false);
+  for(const bad of [{videoCodec:'vp9'},{videoCodec:1},{yuv444:'true'},{gameOptimizations:1}]){
+    assert.throws(()=>envelope(host(),identities.client,bad),{code:'INVALID_STREAM_OPTIONS'});
+  }
+});
+
+test('stderr ring buffer captures bounded sanitized diagnostics and scrubs secrets',async t=>{
+  assert.equal(sanitizeStderrLine('normal decoder warning'), 'normal decoder warning');
+  assert.equal(sanitizeStderrLine('-----BEGIN PRIVATE KEY-----'), null);
+  assert.equal(sanitizeStderrLine('authKey=secret-value'), null);
+  const stderrFixture=`process.stdin.once('data',()=>{process.stderr.write('decoder info line 1\\n-----BEGIN PRIVATE KEY-----\\nauthKey=leak\\n');for(let i=0;i<50;i++)process.stderr.write('diag-'+i+'\\n');process.stdout.write(JSON.stringify({version:1,event:'connected'})+'\\n');});process.stdin.on('end',()=>process.exit(0));setTimeout(()=>process.exit(0),5000);`;
+  const viewer=new StreamViewer({directory:'.',store:store(),resolveExecutable:()=>process.execPath,
+    spawnProcess:(file,_a,options)=>spawn(file,['-e',stderrFixture],{...options,env:{...options.env,...(process.versions.electron?{ELECTRON_RUN_AS_NODE:'1'}:{})}})});
+  t.after(()=>viewer.stop());
+  await viewer.open();await until(()=>viewer.phase==='running' && viewer.diagnostics().stderr.length===40);
+  const lines=viewer.diagnostics().stderr;
+  assert.equal(lines.length,40);
+  assert.equal(lines[0],'diag-10');
+  assert.equal(lines[39],'diag-49');
+  assert.ok(lines.every(l=>!l.includes('PRIVATE KEY') && !l.includes('authKey')));
+  viewer.stop();
+  await until(()=>!viewer.child);
+  assert.equal(viewer.diagnostics().stderr.length,40);
+});
+
+test('weak-network controller steps down bitrate smoothly on loss/stalls, recommends 30fps at floor, and recovers without thrashing',()=>{
+  const ctrl=new WeakNetworkController({initialKbps:12000,ceilingKbps:12000,height:1080,fps:60});
+  let now=0;ctrl.onConnected(now);
+  now=11000;
+  // 3 consecutive seconds of 15% frame drop triggers smooth 25% step-down (12000 -> 9000).
+  assert.equal(ctrl.observeStatistics({elapsedMs:1000,receivedFrames:60,renderedFrames:51,videoBytes:900000},now),null);
+  now+=1000;assert.equal(ctrl.observeStatistics({elapsedMs:1000,receivedFrames:60,renderedFrames:51,videoBytes:900000},now),null);
+  now+=1000;const step1=ctrl.observeStatistics({elapsedMs:1000,receivedFrames:60,renderedFrames:51,videoBytes:900000},now);
+  assert.deepEqual(step1,{action:'bitrate',budgetKbps:9000,reason:'loss_or_rtt'});
+  // Cooldown prevents immediate thrashing.
+  now+=3000;assert.equal(ctrl.observeStatistics({elapsedMs:1000,receivedFrames:60,renderedFrames:30,videoBytes:500000},now),null);
+  // Alternating active + static clean intervals accumulate healthyMs without resetting on static frames, recovering after 25s active.
+  now+=15000;
+  let recovered=null;
+  for(let i=0;i<30 && !recovered;i++){
+    now+=1000;
+    recovered=ctrl.observeStatistics({elapsedMs:1000,receivedFrames:60,renderedFrames:60,videoBytes:1000000},now);
+    if(!recovered){
+      now+=1000;
+      assert.equal(ctrl.observeStatistics({elapsedMs:1000,receivedFrames:10,renderedFrames:10,videoBytes:30000},now),null);
+    }
+  }
+  assert.equal(recovered?.action,'bitrate');assert.ok(recovered.budgetKbps>9000 && recovered.budgetKbps<=12000);
+  // Severe frame stall at floor recommends 30fps preset.
+  const floorCtrl=new WeakNetworkController({initialKbps:3000,ceilingKbps:12000,height:1080,fps:60});
+  floorCtrl.onConnected(0);
+  const rec=floorCtrl.observeProgress({received:100,rendered:100,receivedAgeMs:3000,renderedAgeMs:3000},20000);
+  assert.equal(rec?.action,'recommend-30fps');
+  assert.equal(floorCtrl.snapshot().recommend30fps,true);
+});
+
+test('StreamViewer wires stream-statistics-v1 drops to live bitrate step-down',async t=>{
+  let now=0;const requested=[];
+  const f=manager(store(),{resolveTelemetry:()=>true,resolveStatistics:()=>true,now:()=>now,requestLiveBitrate:kbps=>{requested.push(kbps);return true;}});
+  t.after(()=>f.viewer.stop());
+  await f.viewer.open({width:1920,height:1080,fps:60,bitrate:12000});await until(()=>f.viewer.phase==='running');
+  const sendStats=(elapsedMs,receivedFrames,renderedFrames,videoBytes)=>f.child.send({version:1,event:'statistics',elapsedMs,receivedFrames,renderedFrames,videoBytes});
+  now=12000;sendStats(1000,60,60,1000000);await until(()=>f.viewer.record?.lastStatsSample);
+  // Send 2s of severe drops (>=20% lost) to trigger immediate step-down.
+  now=13000;sendStats(2000,120,90,1500000);
+  now=14000;sendStats(3000,180,120,2000000);
+  await until(()=>requested.length===1);
+  assert.equal(requested[0],7000);
+  assert.equal(f.viewer.snapshot().weakNetwork.state,'degraded');
 });

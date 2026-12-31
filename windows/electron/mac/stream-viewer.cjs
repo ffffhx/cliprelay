@@ -8,15 +8,166 @@ const inputProtocol=require('./input-protocol.cjs');
 const {InputSession}=require('./input-session.cjs');
 const {StreamStatistics}=require('./stream-statistics.cjs');
 const recoveryTransportErrors=new Set(['HTTP_429','HTTP_503','TIMEOUT','ECONNRESET','ECONNREFUSED','ETIMEDOUT','EHOSTUNREACH','ENETUNREACH']);
+const VALID_VIDEO_CODECS=new Set(['auto','hevc','av1','h264']);
+const ALLOWED_STREAM_OPTION_KEYS=new Set(['width','height','fps','bitrate','fullscreen','videoCodec','yuv444','gameOptimizations']);
+const STDERR_SECRET_PATTERN=/private\s+key|certificate|authkey|tskey|password|bearer|clientid|-----begin|-----end/i;
+const MAX_STDERR_LINES=40;
+const MAX_STDERR_LINE_LENGTH=256;
 
-function envelope(host,identity,options={},telemetry=false,inputEpochs=false,statistics=false){
+function sanitizeStderrLine(raw){
+  if(typeof raw!=='string')return null;
+  const line=raw.replace(/[\x00-\x08\x0b-\x1f\x7f]/g,' ').trim();
+  if(!line || STDERR_SECRET_PATTERN.test(line))return null;
+  return line.length>MAX_STDERR_LINE_LENGTH?line.slice(0,MAX_STDERR_LINE_LENGTH)+'…':line;
+}
+
+class WeakNetworkController{
+  constructor({initialKbps=12000,ceilingKbps=initialKbps,height=1080,fps=60,warmupMs=10000,lowerIntervalMs=15000,recoveryMs=25000,maxBackoffMs=120000}={}){
+    this.ceilingKbps=Math.max(1000,Math.min(100000,ceilingKbps));
+    const minFloor=height>=1080?3000:1500;
+    this.floorKbps=Math.max(1000,Math.min(minFloor,Math.min(this.ceilingKbps,Math.max(1000,initialKbps))));
+    this.currentKbps=Math.max(this.floorKbps,Math.min(initialKbps,this.ceilingKbps));
+    this.fps=fps;this.warmupMs=warmupMs;this.lowerIntervalMs=lowerIntervalMs;this.recoveryMs=recoveryMs;this.maxBackoffMs=maxBackoffMs;
+    this.connectedAt=null;this.lastChangeAt=-lowerIntervalMs;this.increaseAllowedAt=0;this.recoveryBackoffMs=30000;
+    this.previousProbeKbps=0;this.baselineRttMs=-1;
+    this.poorMs=0;this.severeMs=0;this.stallMs=0;this.healthyMs=0;this.stalledWindows=0;
+    this.degraded=false;this.recommend30fps=false;this.lastReason='';this.adjustments=0;this.events=[];
+  }
+  onConnected(nowMs){this.connectedAt=nowMs;this.poorMs=0;this.severeMs=0;this.stallMs=0;this.healthyMs=0;}
+  recordEvent(nowMs,kind,detail){
+    this.events.push({atMs:Math.round(nowMs),kind,detail});
+    if(this.events.length>20)this.events.shift();
+  }
+  onRateApplied(budgetKbps,nowMs){
+    if(Number.isInteger(budgetKbps)&&budgetKbps>=1000&&budgetKbps<=100000){
+      this.currentKbps=budgetKbps;this.lastChangeAt=nowMs;
+    }
+  }
+  onRateRejected(actualKbps,nowMs){
+    if(Number.isInteger(actualKbps)&&actualKbps>=1000&&actualKbps<=100000)this.currentKbps=actualKbps;
+    this.previousProbeKbps=0;this.lastChangeAt=nowMs;
+    this.increaseAllowedAt=Math.max(this.increaseAllowedAt,nowMs+this.recoveryMs);
+    this.poorMs=0;this.severeMs=0;this.healthyMs=0;
+  }
+  observeStatistics(delta,nowMs){
+    if(!delta || delta.elapsedMs<500 || delta.elapsedMs>4000)return null;
+    if(this.connectedAt===null)this.connectedAt=nowMs;
+    if(nowMs-this.connectedAt<this.warmupMs)return null;
+    const duration=Math.min(2000,delta.elapsedMs);
+    const receivedFrames=Math.max(0,delta.receivedFrames||0),renderedFrames=Math.max(0,delta.renderedFrames||0);
+    const lossRatio=receivedFrames>0?Math.max(0,(receivedFrames-renderedFrames)/receivedFrames):0;
+    const receivedKbps=Math.max(0,delta.videoBytes||0)*8/delta.elapsedMs;
+    const loaded=receivedKbps>=this.currentKbps*0.45;
+    if(typeof delta.rttMs==='number' && delta.rttMs>=0 && (this.baselineRttMs<0 || delta.rttMs<this.baselineRttMs))this.baselineRttMs=delta.rttMs;
+    const rttHigh=typeof delta.rttMs==='number' && delta.rttMs>=0 && this.baselineRttMs>=0 && delta.rttMs>this.baselineRttMs+Math.max(50,this.baselineRttMs/2);
+    const poor=(receivedFrames>=10 && lossRatio>=0.08) || (loaded && rttHigh);
+    const severe=receivedFrames>=10 && lossRatio>=0.20;
+    this.poorMs=poor?this.poorMs+duration:0;
+    this.severeMs=severe?this.severeMs+duration:0;
+    if(poor || severe || this.stallMs>0){
+      this.healthyMs=0;
+    }else if(loaded && lossRatio<=0.01 && !rttHigh){
+      this.healthyMs+=duration;
+    }
+    // Static low-throughput clean frames intentionally preserve healthyMs.
+    if((this.poorMs>=3000 || this.severeMs>=2000) && nowMs-this.lastChangeAt>=this.lowerIntervalMs){
+      const factor=this.severeMs>=2000?0.60:0.75;
+      let target=Math.max(this.floorKbps,Math.floor((this.currentKbps*factor)/500)*500);
+      if(this.previousProbeKbps>0){
+        target=Math.min(target,this.previousProbeKbps);
+        this.increaseAllowedAt=nowMs+this.recoveryBackoffMs;
+        this.recoveryBackoffMs=Math.min(this.maxBackoffMs,this.recoveryBackoffMs*2);
+      }
+      this.previousProbeKbps=0;this.poorMs=0;this.severeMs=0;this.healthyMs=0;
+      const reason=factor===0.60?'severe_loss':'loss_or_rtt';
+      if(target<this.currentKbps){
+        this.currentKbps=target;this.lastChangeAt=nowMs;this.degraded=true;this.lastReason=reason;this.adjustments++;
+        this.recordEvent(nowMs,'step-down',{bitrateKbps:target,reason});
+        return {action:'bitrate',budgetKbps:target,reason};
+      }
+      if(this.fps>30 && !this.recommend30fps){
+        this.recommend30fps=true;this.degraded=true;this.lastReason='at_floor_congestion';this.lastChangeAt=nowMs;
+        this.recordEvent(nowMs,'recommend-30fps',{bitrateKbps:this.currentKbps,reason:'at_floor_congestion'});
+        return {action:'recommend-30fps',reason:'at_floor_congestion'};
+      }
+      return null;
+    }
+    if(this.previousProbeKbps>0 && this.healthyMs>=10000){
+      this.previousProbeKbps=0;this.recoveryBackoffMs=30000;
+    }
+    if(this.previousProbeKbps===0 && this.currentKbps<this.ceilingKbps && this.healthyMs>=this.recoveryMs &&
+        nowMs>=this.increaseAllowedAt && nowMs-this.lastChangeAt>=this.recoveryMs){
+      this.previousProbeKbps=this.currentKbps;
+      const step=Math.max(500,Math.floor((this.currentKbps*0.15)/500)*500);
+      const target=Math.min(this.ceilingKbps,this.currentKbps+step);
+      this.currentKbps=target;this.lastChangeAt=nowMs;this.healthyMs=0;this.adjustments++;
+      if(target>=this.ceilingKbps){this.degraded=false;this.recommend30fps=false;this.lastReason='';}
+      else this.lastReason='recovering';
+      this.recordEvent(nowMs,'recover',{bitrateKbps:target});
+      return {action:'bitrate',budgetKbps:target,reason:'recovery'};
+    }
+    return null;
+  }
+  observeProgress(progress,nowMs){
+    if(!progress)return null;
+    if(this.connectedAt===null)this.connectedAt=nowMs;
+    if(nowMs-this.connectedAt<this.warmupMs)return null;
+    const age=Math.max(progress.receivedAgeMs||0,progress.renderedAgeMs||0);
+    if(progress.rendered>0 && age>=2000){
+      this.stallMs=age;this.healthyMs=0;
+      if(age>=2500 && nowMs-this.lastChangeAt>=this.lowerIntervalMs){
+        this.stalledWindows++;
+        let target=Math.max(this.floorKbps,Math.floor((this.currentKbps*0.65)/500)*500);
+        if(this.previousProbeKbps>0){
+          target=Math.min(target,this.previousProbeKbps);
+          this.increaseAllowedAt=nowMs+this.recoveryBackoffMs;
+          this.recoveryBackoffMs=Math.min(this.maxBackoffMs,this.recoveryBackoffMs*2);
+        }
+        this.previousProbeKbps=0;this.lastChangeAt=nowMs;
+        if(target<this.currentKbps){
+          this.currentKbps=target;this.degraded=true;this.lastReason='frame_stall';this.adjustments++;
+          if(this.fps>30 && this.stalledWindows>=2)this.recommend30fps=true;
+          this.recordEvent(nowMs,'stall-step-down',{bitrateKbps:target,stallMs:age});
+          return {action:'bitrate',budgetKbps:target,reason:'frame_stall'};
+        }
+        if(this.fps>30){
+          this.recommend30fps=true;this.degraded=true;this.lastReason='frame_stall_at_floor';
+          this.recordEvent(nowMs,'stall-recommend-30fps',{bitrateKbps:this.currentKbps,stallMs:age});
+          return {action:'recommend-30fps',reason:'frame_stall_at_floor'};
+        }
+      }
+    }else if(age<1000){
+      this.stallMs=0;
+    }
+    return null;
+  }
+  snapshot(){
+    return {
+      state:this.stallMs>=2000?'stalled':this.degraded?'degraded':'healthy',
+      currentKbps:this.currentKbps,ceilingKbps:this.ceilingKbps,floorKbps:this.floorKbps,
+      recommend30fps:this.recommend30fps,lastReason:this.lastReason,adjustments:this.adjustments,
+      recentEvents:this.events.slice(-5)
+    };
+  }
+}
+
+function envelope(host,identity,options={},telemetry=false,inputEpochs=false,statistics=false,videoOptions=false){
   validateIdentity(identity);
   const target=endpoint(host.address,host.port);
   if(target.port>65514 || target.address.includes('%'))throw fault('INVALID_STREAM_TARGET');
   const certificate=new crypto.X509Certificate(host.certificate);
   if(crypto.createHash('sha256').update(certificate.raw).digest('hex')!==host.id || !/^[a-f0-9]{32}$/.test(host.clientId))throw fault('INVALID_STREAM_TARGET');
-  if(!options || typeof options!=='object' || Array.isArray(options) || Object.keys(options).some(k=>!['width','height','fps','bitrate','fullscreen'].includes(k)))throw fault('INVALID_STREAM_OPTIONS');
-  const value={version:1,...target,clientId:host.clientId,certificate:identity.cert,privateKey:identity.key,hostCertificate:host.certificate,width:1920,height:1080,fps:60,bitrate:12000,fullscreen:true,...options};
+  if(!options || typeof options!=='object' || Array.isArray(options) || Object.keys(options).some(k=>!ALLOWED_STREAM_OPTION_KEYS.has(k)))throw fault('INVALID_STREAM_OPTIONS');
+  if(options.videoCodec!==undefined && (typeof options.videoCodec!=='string' || !VALID_VIDEO_CODECS.has(options.videoCodec)))throw fault('INVALID_STREAM_OPTIONS');
+  if(options.yuv444!==undefined && typeof options.yuv444!=='boolean')throw fault('INVALID_STREAM_OPTIONS');
+  if(options.gameOptimizations!==undefined && typeof options.gameOptimizations!=='boolean')throw fault('INVALID_STREAM_OPTIONS');
+  const {videoCodec,yuv444,gameOptimizations,...baseOptions}=options;
+  const value={version:1,...target,clientId:host.clientId,certificate:identity.cert,privateKey:identity.key,hostCertificate:host.certificate,width:1920,height:1080,fps:60,bitrate:12000,fullscreen:true,...baseOptions};
+  if(videoOptions===true){
+    if(videoCodec!==undefined)value.videoCodec=videoCodec;
+    if(yuv444!==undefined)value.yuv444=yuv444;
+    if(gameOptimizations!==undefined)value.gameOptimizations=gameOptimizations;
+  }
   if(telemetry===true)value.telemetry=true;
   if(inputEpochs===true){if(telemetry!==true)throw fault('INVALID_STREAM_OPTIONS');value.inputEpochs=true;}
   if(statistics===true){if(telemetry!==true)throw fault('INVALID_STREAM_OPTIONS');value.statistics=true;}
@@ -42,6 +193,9 @@ function inputCapability(directory){
 function statisticsCapability(directory){
   try{return JSON.parse(fs.readFileSync(path.join(directory,'manifest.json'),'utf8')).capabilities?.includes('stream-statistics-v1')===true;}catch{return false;}
 }
+function videoOptionsCapability(directory){
+  try{return JSON.parse(fs.readFileSync(path.join(directory,'manifest.json'),'utf8')).capabilities?.includes('video-options-v1')===true;}catch{return false;}
+}
 
 function executable(directory,platform=process.platform,overlay=false){
   const relative=platform==='win32'?'runtime/ClipRelayStream.exe':platform==='darwin'?'runtime/ClipRelayStream.app/Contents/MacOS/Moonlight':null;
@@ -59,19 +213,22 @@ function executable(directory,platform=process.platform,overlay=false){
 
 class StreamViewer{
   constructor({directory,store,onUpdate=()=>{},spawnProcess=spawn,resolveExecutable=executable,resolveTelemetry=telemetryCapability,now=()=>performance.now(),
-    resolveInput=inputCapability,resolveStatistics=statisticsCapability,inputRequest=inputProtocol.request,displayRequest,inputTimeoutMs=15000,inputPollMs=100,
+    resolveInput=inputCapability,resolveStatistics=statisticsCapability,resolveVideoOptions=videoOptionsCapability,requestLiveBitrate=null,onDiagnostic=()=>{},
+    inputRequest=inputProtocol.request,displayRequest,inputTimeoutMs=15000,inputPollMs=100,
     retryDelays=[500,1000,2000,5000],recoveryMs=90000,maxRetries=8,stableMs=15000,startupMs=45000,killMs=3000}){
     Object.assign(this,{directory,store,onUpdate,spawnProcess,resolveExecutable,resolveTelemetry,now,retryDelays,recoveryMs,maxRetries,stableMs,startupMs,killMs});
-    Object.assign(this,{resolveInput,resolveStatistics,inputRequest,displayRequest,inputTimeoutMs,inputPollMs});
-    this.phase='idle';this.generation=0;this.available=false;this.error='';
-    try{this.file=this.resolveExecutable(directory);this.available=true;}catch{}
+    Object.assign(this,{resolveInput,resolveStatistics,resolveVideoOptions,requestLiveBitrate,onDiagnostic,inputRequest,displayRequest,inputTimeoutMs,inputPollMs});
+    this.phase='idle';this.generation=0;this.available=false;this.videoOptions=false;this.error='';this.lastStderr=[];
+    try{this.file=this.resolveExecutable(directory);this.available=true;this.videoOptions=this.resolveVideoOptions(directory);}catch{}
   }
+  diagnostics(){return {stderr:[...(this.record?.stderr || this.lastStderr)],weakNetwork:this.record?.weakNetwork?.snapshot() || null};}
   snapshot(){
     const record=this.record,p=record?.progress;
     const progress=p && !record.closing && this.phase==='running'?{...p,receivedAgeMs:Math.min(60000,Math.ceil(Math.max(0,this.now()-record.receivedAt))),renderedAgeMs:Math.min(60000,Math.ceil(Math.max(0,this.now()-record.renderedAt)))}:null;
     const statistics=progress?{...(record.statistics?.snapshot(this.now())||{phase:'unavailable',bitrateMbps:null,fps:null}),
       width:progress.renderedAgeMs<3000?progress.width:0,height:progress.renderedAgeMs<3000?progress.height:0}:null;
-    return {available:this.available,phase:this.phase,hostName:this.intent?.bound.name || '',error:this.error,retry:this.intent?.retries || 0,telemetry:!!record?.telemetry,progress,statistics,input:{...(record?.input?.snapshot()||{phase:'unavailable'}),manualPaused:this.intent?.manualPaused===true}};
+    const weakNetwork=record?.weakNetwork && !record.closing && this.phase==='running'?record.weakNetwork.snapshot():null;
+    return {available:this.available,videoOptions:this.videoOptions,phase:this.phase,hostName:this.intent?.bound.name || '',error:this.error,retry:this.intent?.retries || 0,telemetry:!!record?.telemetry,progress,statistics,weakNetwork,diagnostics:{stderr:[...(record?.stderr || this.lastStderr)]},input:{...(record?.input?.snapshot()||{phase:'unavailable'}),manualPaused:this.intent?.manualPaused===true}};
   }
   changed(){this.onUpdate(this.snapshot());}
   authorized(){
@@ -144,15 +301,19 @@ class StreamViewer{
       // reaches an older host. Never silently fall back to unrestricted input.
       if(intent.manualPaused&&!inputEpochs)throw fault('INPUT_UNSUPPORTED');
       const statistics=telemetry&&this.resolveStatistics(this.directory);
-      bytes=envelope(host,identity,intent.options,telemetry,inputEpochs,statistics);
+      const videoOptions=this.resolveVideoOptions(this.directory)===true;
+      this.videoOptions=videoOptions;
+      bytes=envelope(host,identity,intent.options,telemetry,inputEpochs,statistics,videoOptions);
       // The host app owns this child. Its still-open stdin is the session lease;
       // normal quit and crashes close it. Credentials never enter argv/env/disk.
       const env={...process.env};
       for(const key of ['ELECTRON_RUN_AS_NODE','CHROME_CRASHPAD_PIPE_NAME','QT_PLUGIN_PATH','QML2_IMPORT_PATH','QT_QPA_PLATFORM_PLUGIN_PATH','QT_QPA_PLATFORM','QT_LOGGING_RULES'])delete env[key];
-      const child=this.spawnProcess(file,['--cliprelay-session'],{cwd:path.dirname(file),env,windowsHide:true,stdio:['pipe','pipe','ignore'],shell:false});
+      const child=this.spawnProcess(file,['--cliprelay-session'],{cwd:path.dirname(file),env,windowsHide:true,stdio:['pipe','pipe','pipe'],shell:false});
       this.child=child;
-      const record=this.record={child,host,intent,connected:false,ended:false,bytes:0,buffer:'',closing:false,telemetry,budgetAt:this.now()};
+      const record=this.record={child,host,intent,connected:false,ended:false,bytes:0,buffer:'',stderr:[],stderrRemainder:'',closing:false,telemetry,budgetAt:this.now(),lastStatsSample:null};
+      this.lastStderr=[];
       if(statistics)record.statistics=new StreamStatistics();
+      if(telemetry)record.weakNetwork=new WeakNetworkController({initialKbps:intent.options.bitrate||12000,ceilingKbps:intent.options.bitrate||12000,height:intent.options.height||1080,fps:intent.options.fps||60});
       if(inputEpochs)record.input=new InputSession({host:{...host},identity,instance:inputState.instance,
         current:()=>this.currentSession()===record,progress:()=>this.snapshot().progress,
         write:(frame,callback)=>{if(this.currentSession()!==record)throw fault('CANCELLED');return child.stdin.write(frame,callback);},
@@ -174,6 +335,10 @@ class StreamViewer{
       child.stdin.on('error',()=>{if(this.record===record && !record.closing)this.finish('VIEWER_UNAVAILABLE');});
       child.stdout.on('data',chunk=>this.events(record,chunk));
       child.stdout.on('error',()=>{if(this.record===record && !record.closing)this.finish('VIEWER_PROTOCOL_ERROR');});
+      if(child.stderr){
+        child.stderr.on('data',chunk=>this.captureStderr(record,chunk));
+        child.stderr.on('error',()=>{});
+      }
       record.startTimer=setTimeout(()=>{if(this.record===record && !record.connected)this.finish('VIEWER_START_TIMEOUT');},this.startupMs);record.startTimer.unref?.();
       await new Promise((resolve,reject)=>{
         child.once('error',()=>reject(fault('VIEWER_UNAVAILABLE')));
@@ -214,6 +379,7 @@ class StreamViewer{
       if(!sameRoute(authorized,record.host)){this.recover();return;}
       if(event.event==='statistics'){
         if(!record.statistics.update(event,this.now())){this.finish('VIEWER_PROTOCOL_ERROR');return;}
+        this.handleWeakNetworkStatistics(record,event);
         this.changed();
       }else if(event.event==='input'){
         record.input.receive(event);if(record.closing)return;
@@ -227,9 +393,12 @@ class StreamViewer{
         const now=this.now(),receivedAt=now-event.receivedAgeMs,renderedAt=now-event.renderedAgeMs;
         record.receivedAt=p&&p.received===event.received?Math.min(record.receivedAt,receivedAt):receivedAt;
         record.renderedAt=p&&p.rendered===event.rendered?Math.min(record.renderedAt,renderedAt):renderedAt;
-        record.progress={received:event.received,rendered:event.rendered,width:event.width,height:event.height,receivedAgeMs:event.receivedAgeMs,renderedAgeMs:event.renderedAgeMs};this.changed();
+        record.progress={received:event.received,rendered:event.rendered,width:event.width,height:event.height,receivedAgeMs:event.receivedAgeMs,renderedAgeMs:event.renderedAgeMs};
+        this.handleWeakNetworkProgress(record,record.progress);
+        this.changed();
       }else if(event.event==='connected'){
         record.connected=true;clearTimeout(record.startTimer);clearTimeout(this.deadlineTimer);
+        record.weakNetwork?.onConnected(this.now());
         this.phase='running';this.error='';this.changed();
         if(record.input)void record.input.initialize(record.intent.manualPaused).catch(()=>{});
         this.stableTimer=setTimeout(()=>{if(this.record===record && this.intent===record.intent){this.intent.retries=0;this.intent.since=null;}},this.stableMs);this.stableTimer.unref?.();
@@ -257,9 +426,52 @@ class StreamViewer{
     if(this.currentSession()!==record||!record.input||typeof paused!=='boolean')return false;
     this.intent.manualPaused=paused;this.changed();return true;
   }
+  captureStderr(record,chunk){
+    if(!record)return;
+    const text=record.stderrRemainder+chunk.toString('utf8');
+    const lines=text.split(/\r?\n/);
+    record.stderrRemainder=lines.pop().slice(0,MAX_STDERR_LINE_LENGTH*2);
+    for(const raw of lines){
+      const clean=sanitizeStderrLine(raw);
+      if(!clean)continue;
+      record.stderr.push(clean);
+      if(record.stderr.length>MAX_STDERR_LINES)record.stderr.shift();
+    }
+    if(this.record===record)this.lastStderr=[...record.stderr];
+  }
+  applyWeakNetworkDecision(record,decision){
+    if(!decision)return;
+    try{this.onDiagnostic({type:'weak-network',...decision});}catch{}
+    if(decision.action==='bitrate' && typeof this.requestLiveBitrate==='function'){
+      try{
+        const accepted=this.requestLiveBitrate(decision.budgetKbps,record);
+        if(accepted===false)record.weakNetwork?.onRateRejected(record.intent.options.bitrate||12000,this.now());
+      }catch{record.weakNetwork?.onRateRejected(record.intent.options.bitrate||12000,this.now());}
+    }
+  }
+  handleWeakNetworkStatistics(record,event){
+    if(!record.weakNetwork)return;
+    if(!record.lastStatsSample){record.lastStatsSample={...event};return;}
+    const elapsedMs=event.elapsedMs-record.lastStatsSample.elapsedMs;
+    if(elapsedMs<1000)return;
+    const delta={
+      elapsedMs,
+      receivedFrames:event.receivedFrames-record.lastStatsSample.receivedFrames,
+      renderedFrames:event.renderedFrames-record.lastStatsSample.renderedFrames,
+      videoBytes:event.videoBytes-record.lastStatsSample.videoBytes
+    };
+    record.lastStatsSample={...event};
+    this.applyWeakNetworkDecision(record,record.weakNetwork.observeStatistics(delta,this.now()));
+  }
+  handleWeakNetworkProgress(record,progress){
+    if(!record.weakNetwork)return;
+    this.applyWeakNetworkDecision(record,record.weakNetwork.observeProgress(progress,this.now()));
+  }
   acceptBitrate(record,budget){
     if(this.currentSession()!==record||!Number.isInteger(budget)||budget<1000||budget>100000)return false;
-    this.intent.options=Object.freeze({...this.intent.options,bitrate:budget});return true;
+    this.intent.options=Object.freeze({...this.intent.options,bitrate:budget});
+    record.weakNetwork?.onRateApplied(budget,this.now());
+    return true;
   }
 }
-module.exports={StreamViewer,envelope,executable};
+module.exports={StreamViewer,WeakNetworkController,envelope,executable,videoOptionsCapability,sanitizeStderrLine};

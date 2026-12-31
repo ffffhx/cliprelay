@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -303,4 +305,215 @@ func TestUDPRejectsUnauthorizedSource(t *testing.T) {
 	if dials.Load() != 0 {
 		t.Fatal("unauthorized UDP reached upstream")
 	}
+}
+
+type fakeBufferConn struct {
+	readAttempts  []int
+	writeAttempts []int
+	maxAllowed    int
+}
+
+func (f *fakeBufferConn) SetReadBuffer(bytes int) error {
+	f.readAttempts = append(f.readAttempts, bytes)
+	if bytes > f.maxAllowed {
+		return errors.New("capped")
+	}
+	return nil
+}
+
+func (f *fakeBufferConn) SetWriteBuffer(bytes int) error {
+	f.writeAttempts = append(f.writeAttempts, bytes)
+	if bytes > f.maxAllowed {
+		return errors.New("capped")
+	}
+	return nil
+}
+
+func TestConfigureUDPBuffersTargets4MBWithFallback(t *testing.T) {
+	full := &fakeBufferConn{maxAllowed: 8 << 20}
+	ConfigureUDPBuffers(full)
+	if len(full.readAttempts) != 1 || full.readAttempts[0] != 4<<20 {
+		t.Fatalf("read attempts = %v, want [4MiB]", full.readAttempts)
+	}
+	if len(full.writeAttempts) != 1 || full.writeAttempts[0] != 4<<20 {
+		t.Fatalf("write attempts = %v, want [4MiB]", full.writeAttempts)
+	}
+
+	capped := &fakeBufferConn{maxAllowed: 2 << 20}
+	ConfigureUDPBuffers(capped)
+	if len(capped.readAttempts) != 2 || capped.readAttempts[0] != 4<<20 || capped.readAttempts[1] != 2<<20 {
+		t.Fatalf("capped read attempts = %v, want [4MiB, 2MiB]", capped.readAttempts)
+	}
+	if len(capped.writeAttempts) != 2 || capped.writeAttempts[0] != 4<<20 || capped.writeAttempts[1] != 2<<20 {
+		t.Fatalf("capped write attempts = %v, want [4MiB, 2MiB]", capped.writeAttempts)
+	}
+}
+
+func TestDropOldestQueueEvictsOldestPackets(t *testing.T) {
+	q := newDropOldestQueue()
+	defer q.close()
+	before := SnapshotUDPDrops().QueueOverflowDrops
+	const total = udpQueueCapacity + 88
+	for i := 0; i < total; i++ {
+		q.push(acquirePacket([]byte(fmt.Sprintf("pkt-%04d", i))))
+	}
+	after := SnapshotUDPDrops().QueueOverflowDrops
+	if after-before != 88 {
+		t.Fatalf("queue overflow drops = %d, want 88", after-before)
+	}
+	ctx := context.Background()
+	done := make(chan struct{})
+	for expected := 88; expected < total; expected++ {
+		pkt, ok := q.pop(ctx, done)
+		if !ok {
+			t.Fatalf("queue ended early at %d", expected)
+		}
+		got := string(pkt.data)
+		pkt.release()
+		want := fmt.Sprintf("pkt-%04d", expected)
+		if got != want {
+			t.Fatalf("popped %q, want %q (drop-oldest violated)", got, want)
+		}
+	}
+}
+
+type fakeTimeoutErr struct{}
+
+func (fakeTimeoutErr) Error() string   { return "i/o timeout" }
+func (fakeTimeoutErr) Timeout() bool   { return true }
+func (fakeTimeoutErr) Temporary() bool { return true }
+
+type flakyPacketConn struct {
+	net.PacketConn
+	mu          sync.Mutex
+	failWriteAt map[int]error
+	writeCount  int
+}
+
+func (f *flakyPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	f.mu.Lock()
+	f.writeCount++
+	err := f.failWriteAt[f.writeCount]
+	f.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return f.PacketConn.WriteTo(p, addr)
+}
+
+type flakyConn struct {
+	net.Conn
+	mu          sync.Mutex
+	failWriteAt map[int]error
+	writeCount  int
+}
+
+func (f *flakyConn) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	f.writeCount++
+	err := f.failWriteAt[f.writeCount]
+	f.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return f.Conn.Write(p)
+}
+
+func runTransientWriteSurvivalTest(t *testing.T, downstreamErr, upstreamErr error) {
+	t.Helper()
+	echo, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := echo.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteTo(buf[:n], addr)
+		}
+	}()
+	rawListener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := &flakyPacketConn{
+		PacketConn:  rawListener,
+		failWriteAt: map[int]error{2: downstreamErr},
+	}
+	var dials atomic.Int32
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &flakyConn{
+			Conn:        conn,
+			failWriteAt: map[int]error{3: upstreamErr},
+		}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- UDP(ctx, listener, dial, echo.LocalAddr().String(), allowAll) }()
+
+	client, err := net.Dial("udp4", rawListener.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(3 * time.Second))
+
+	beforeDrops := SnapshotUDPDrops().TransientWriteDrops
+	// Packet 1 succeeds (upstream write #1, downstream write #1).
+	if _, err := client.Write([]byte("pkt-1")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	n, err := client.Read(buf)
+	if err != nil || string(buf[:n]) != "pkt-1" {
+		t.Fatalf("pkt-1 got %q, %v", buf[:n], err)
+	}
+	// Packet 2 hits downstream transient write error (downstream write #2 dropped).
+	if _, err := client.Write([]byte("pkt-2-drop-down")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	// Packet 3 hits upstream transient write error (upstream write #3 dropped).
+	if _, err := client.Write([]byte("pkt-3-drop-up")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	// Packet 4 must still be forwarded over the SAME session without re-dialing!
+	if _, err := client.Write([]byte("pkt-4-after-transient")); err != nil {
+		t.Fatal(err)
+	}
+	n, err = client.Read(buf)
+	if err != nil || string(buf[:n]) != "pkt-4-after-transient" {
+		t.Fatalf("pkt-4 after transient errors got %q, %v", buf[:n], err)
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("session was torn down and redialed: dials = %d, want 1", dials.Load())
+	}
+	afterDrops := SnapshotUDPDrops().TransientWriteDrops
+	if afterDrops-beforeDrops < 2 {
+		t.Fatalf("expected >= 2 recorded transient write drops, got %d", afterDrops-beforeDrops)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("UDP bridge did not stop after cancellation")
+	}
+}
+
+func TestUDPTransientTimeoutKeepsSessionAlive(t *testing.T) {
+	runTransientWriteSurvivalTest(t, fakeTimeoutErr{}, fakeTimeoutErr{})
 }

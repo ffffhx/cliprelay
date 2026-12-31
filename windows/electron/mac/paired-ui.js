@@ -16,10 +16,26 @@ export async function mount(root,api,close,initial){
   function feedback(value){feedbackText=value;feedbackUntil=Date.now()+5000;status.textContent=value;}
   const clipboardSync=mountClipboard(root,async(action,data)=>{const next=await api.request(action,data);if(state.clipboardSync?.viewId===data.viewId){state=next;render();}return state;});
   const remote=element('section');remote.append(element('h2','远程桌面'));
+  const routeBanner=element('div');routeBanner.className='route-pill';routeBanner.hidden=true;remote.append(routeBanner);
+  const PRESETS={
+    '720':{width:1280,height:720,fps:30,bitrate:6000,textPreset:false},
+    '1080-30':{width:1920,height:1080,fps:30,bitrate:9000,textPreset:true},
+    '1440-30':{width:2560,height:1440,fps:30,bitrate:14000,textPreset:true},
+    '1440-60':{width:2560,height:1440,fps:60,bitrate:20000,textPreset:false},
+    '1080':{width:1920,height:1080,fps:60,bitrate:12000,textPreset:false},
+    '2160':{width:3840,height:2160,fps:60,bitrate:35000,textPreset:false}
+  };
   const resolutionLabel=element('label','画面质量'),resolution=element('select');
-  for(const [value,title] of [['720','流畅 · 720p / 30 帧'],['1080','清晰 · 1080p / 60 帧'],['2160','超清 · 4K / 60 帧']]){const option=element('option',title);option.value=value;resolution.append(option);}resolution.value='1080';resolutionLabel.append(resolution);remote.append(resolutionLabel);
+  for(const [value,title] of [['1080-30','文字清晰 · 1080p / 30 帧 (9 Mbps)'],['1440-30','高分文字 · 1440p / 30 帧 (14 Mbps)'],['1440-60','高分流畅 · 1440p / 60 帧 (20 Mbps)'],['1080','清晰 · 1080p / 60 帧 (12 Mbps)'],['720','流畅 · 720p / 30 帧 (6 Mbps)'],['2160','超清 · 4K / 60 帧 (35 Mbps)']]){const option=element('option',title);option.value=value;resolution.append(option);}resolution.value='1080';resolutionLabel.append(resolution);
+  const codecLabel=element('label','视频编码'),codec=element('select');
+  for(const [value,title] of [['auto','自动'],['hevc','HEVC'],['av1','AV1'],['h264','H.264']]){const option=element('option',title);option.value=value;codec.append(option);}codec.value='auto';codecLabel.append(codec);
+  let codecTouched=false;
+  resolution.onchange=()=>{const base=PRESETS[resolution.value]||PRESETS['1080'];if(!codecTouched)codec.value=base.textPreset?'hevc':'auto';};
+  codec.onchange=()=>{codecTouched=true;};
+  const yuvLabel=element('label','文字清晰模式 (YUV 4:4:4)');yuvLabel.className='clipboard-toggle';const yuv444=element('input');yuv444.type='checkbox';yuvLabel.append(yuv444);
+  remote.append(resolutionLabel,codecLabel,yuvLabel);
   const openRemote=element('button','打开远程桌面'),stopRemote=element('button','结束远控'),remoteStatus=element('p');
-  openRemote.onclick=()=>run(async()=>{const preset=resolution.value==='720'?{width:1280,height:720,fps:30,bitrate:6000}:resolution.value==='2160'?{width:3840,height:2160,fps:60,bitrate:35000}:{width:1920,height:1080,fps:60,bitrate:12000};state=await api.request('viewer-open',preset);render();});
+  openRemote.onclick=()=>run(async()=>{const base=PRESETS[resolution.value]||PRESETS['1080'];const preset={width:base.width,height:base.height,fps:base.fps,bitrate:base.bitrate,videoCodec:codec.value||(base.textPreset?'hevc':'auto'),yuv444:yuv444.checked===true};state=await api.request('viewer-open',preset);render();});
   stopRemote.onclick=()=>change('viewer-stop');remote.append(openRemote,stopRemote,remoteStatus);root.append(remote);
   const bitrate=mountBitrate(remote,async(action,data)=>{state=await api.request(action,data);render();return state;});
   const displays=mountDisplays(remote,async(action,data)=>{state=await api.request(action,data);render();return state;});
@@ -70,8 +86,15 @@ export async function mount(root,api,close,initial){
     send.disabled=busy || !current?.enabled || current?.routeReady===false;
     terminalOpen.disabled=busy || !current?.enabled || current?.routeReady===false;
     const phase=state.viewer?.phase || 'idle',active=['starting','running','recovering','closing'].includes(phase);
+    const currentNet=current?.networkId?(state.network?.computers||[]).find(c=>c.id===current.networkId):null;
+    if(current && (current.overlay || currentNet?.phase==='ready')){
+      const routePath=currentNet?.path||'connecting';
+      routeBanner.hidden=false;
+      routeBanner.className='route-pill '+(routePath==='direct'?'direct':routePath==='relay'?'relay':'connecting');
+      routeBanner.textContent=routePath==='direct'?'直连 (Direct P2P)':routePath==='relay'?'中继 (TCP Relay — 画质/稳定性受限)':'正在探测直连通道…';
+    }else{routeBanner.hidden=true;routeBanner.textContent='';routeBanner.className='route-pill';}
     openRemote.disabled=busy || !current?.enabled || current?.routeReady===false || !state.viewer?.available || active;
-    stopRemote.disabled=busy || !active || phase==='closing';resolution.disabled=active;
+    stopRemote.disabled=busy || !active || phase==='closing';resolution.disabled=active;codec.disabled=active;yuv444.disabled=active;
     const viewerErrors={VIEWER_RECOVERY_EXHAUSTED:'暂时无法恢复连接，请检查电脑和网络后重新打开。',UNPAIRED:'电脑已撤销配对，请重新配对。',HOST_CERT_CHANGED:'电脑身份发生变化，请核实后重新配对。',RELAY_UNPAIRED:'电脑已撤销配对，请重新配对。',KEYCHAIN_UNAVAILABLE:'无法解锁配对身份，请检查系统钥匙串。',VIEWER_DECODER_ERROR:'画面解码失败，请调整画质或更新显卡驱动后重新打开。',VIEWER_HOST_ERROR:'电脑结束了远控，请检查电脑状态后重新打开。'};
     const inputError=/^(INPUT_|DISPLAY_)/.test(state.viewer?.error||'')?'画面或输入状态未能确认，远控已结束；请检查电脑后重新打开。':'';
     remoteStatus.textContent=!state.viewer?.available?'请安装包含最新桌面控制组件的 ClipRelay':phase==='error'?(viewerErrors[state.viewer?.error] || inputError || '远控已结束，请检查电脑连接和配对状态。'):({idle:'选择电脑后即可打开桌面。',starting:'正在连接远程桌面…',running:'远控已连接；关闭窗口可结束本次远控。',recovering:'连接中断，正在恢复；可随时结束远控。',closing:'正在结束远控…'})[phase];
@@ -86,7 +109,7 @@ export async function mount(root,api,close,initial){
     const networkKey=JSON.stringify([network.computers,networkBusy,pairing,busy]);if(networkKey!==networkRoster){networkRoster=networkKey;networkList.replaceChildren();
       for(const computer of network.computers){
         const row=element('div');row.className='paired-host';const info=element('div');
-        info.append(element('strong',computer.name),element('small',({ready:computer.path==='connecting'?'等待电脑响应':computer.path==='relay'?'网络已就绪 · 中继':'网络已就绪 · 直连',connecting:'正在连接',waiting:'等待电脑上线',paused:'外网连接已暂停',error:networkErrors[computer.error] || '连接需要处理'})[computer.phase] || '等待连接'));
+        info.append(element('strong',computer.name),element('small',({ready:computer.path==='connecting'?'等待电脑响应':computer.path==='relay'?'中继 (TCP Relay — 画质/稳定性受限)':'直连 (Direct P2P)',connecting:'正在连接',waiting:'等待电脑上线',paused:'外网连接已暂停',error:networkErrors[computer.error] || '连接需要处理'})[computer.phase] || '等待连接'));
         const toggle=element('button',computer.enabled?'暂停外网':'恢复外网');toggle.onclick=()=>change('network-enable',{id:computer.id,enabled:!computer.enabled});row.append(info,toggle);
         if(!computer.paired){const finish=element('button','完成安全配对');finish.disabled=networkBusy || pairing || !computer.enabled;finish.onclick=()=>change('network-pair',{id:computer.id});row.append(finish);}
         const remove=element('button','移除');remove.title='移除本机记录；撤销授权请在被控电脑操作';remove.onclick=()=>change('network-remove',{id:computer.id});row.append(remove);networkList.append(row);

@@ -100,3 +100,49 @@ test('pairing validation stays beside its own form through status polling and cl
   networkForm.onsubmit({preventDefault(){}});await settle();
   assert.equal(networkMessage.textContent,'外网配对后，无需填写电脑 IP。');
 });
+
+test('paired-ui surfaces direct vs relay banner for overlay hosts and sends desktop text-clarity presets with codec and yuv444',async()=>{
+  class Element{
+    constructor(tag){this.tag=tag;this.children=[];this.textContent='';this.value='';this.checked=false;this.hidden=false;this.className='';}
+    append(...nodes){this.children.push(...nodes);}setAttribute(name,value){this[name]=value;}
+    replaceChildren(...nodes){this.children=nodes;}
+    all(predicate){return this.children.flatMap(node=>[...(predicate(node)?[node]:[]),...node.all(predicate)]);}
+  }
+  const root=new Element('main');let poll;const sent=[];
+  let state={
+    hosts:[{id:'h1',name:'Work PC',enabled:true,selected:true,overlay:true,networkId:'n1',routeReady:true}],
+    status:'connected',pairing:{state:'idle'},viewer:{available:true,phase:'idle'},
+    network:{available:true,computers:[{id:'n1',name:'Work PC',enabled:true,paired:true,phase:'ready',path:'relay'}],pairing:{state:'idle'}}
+  };
+  const context={document:{createElement:tag=>new Element(tag)},window:{addEventListener(){}},setInterval:fn=>{poll=fn;},clearInterval(){}};
+  for(const name of ['mountFiles','mountBitrate','mountDisplays','mountInput','mountPrivacy','mountAudioMute','mountSessionLock','mountWake','mountClipboard'])context[name]=()=>({render(){}});
+  const source=fs.readFileSync(path.join(__dirname,'../electron/mac/paired-ui.js'),'utf8').replace(/^import .+;\r?$/gm,'').replace('export async function mount','async function mount');
+  vm.runInNewContext(source+'\nthis.mount=mount;',context);
+  await context.mount(root,{request:async(action,data)=>{sent.push({action,data});return state;}},()=>{},state);
+  const banner=root.all(e=>e.className.includes('route-pill'))[0];
+  assert.equal(banner.hidden,false);
+  assert.match(banner.textContent,/中继 \(TCP Relay/);
+  assert.ok(banner.className.includes('relay'));
+  // Switch to direct P2P and verify banner updates cleanly.
+  state={...state,network:{...state.network,computers:[{...state.network.computers[0],path:'direct'}]}};
+  await poll();
+  assert.match(banner.textContent,/直连 \(Direct P2P\)/);
+  assert.ok(banner.className.includes('direct'));
+  // Select 1440p @ 30fps crisp-text preset -> codec auto-defaults to HEVC; toggle YUV 4:4:4 and open.
+  const [qualitySelect,codecSelect]=root.all(e=>e.tag==='select');
+  const yuvToggle=root.all(e=>e.tag==='input' && e.type==='checkbox')[0];
+  qualitySelect.value='1440-30';qualitySelect.onchange();
+  assert.equal(codecSelect.value,'hevc');
+  yuvToggle.checked=true;
+  const openBtn=root.all(e=>e.tag==='button' && e.textContent==='打开远程桌面')[0];
+  openBtn.onclick();await new Promise(resolve=>setImmediate(resolve));
+  const openReq=sent.find(item=>item.action==='viewer-open');
+  assert.deepEqual({...openReq.data},{width:2560,height:1440,fps:30,bitrate:14000,videoCodec:'hevc',yuv444:true});
+});
+
+test('remote-ui renders direct vs relay banner and desktop text-clarity preset controls',()=>{
+  const src=fs.readFileSync(path.join(__dirname,'../electron/mac/remote-ui.js'),'utf8');
+  for(const token of ['id="route-banner"','直连 (Direct P2P)','中继 (TCP Relay — 画质/稳定性受限)','1080-30','1440-30','1440-60','id="codec"','id="yuv444"','文字清晰模式 (YUV 4:4:4)','recommend30fps']){
+    assert.ok(src.includes(token),`remote-ui.js missing ${token}`);
+  }
+});

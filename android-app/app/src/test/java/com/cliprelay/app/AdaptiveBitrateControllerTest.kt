@@ -46,12 +46,57 @@ class AdaptiveBitrateControllerTest {
         assertEquals(24_000, recover())
     }
 
-    @Test fun demandSpikesAndIdlePeriodsDoNotAccumulateProbeEvidence() {
-        policy = AdaptiveBitrateController(20_000, 40_000).also { it.onConnected(now) }
-        repeat(10) {
-            repeat(120) { assertEquals(0, tick()) }
-            assertEquals(0, tick(bytes = 50_000))
+    @Test fun alternatingActiveAndStaticDesktopFramesRecoverWithin25sActiveTime() {
+        policy = AdaptiveBitrateController(20_000, 20_000, 1080).also { it.onConnected(now) }
+        assertEquals(15_000, lower())
+        policy.onConnected(now)
+        var recovered = 0
+        var activeSeconds = 0
+        // Alternate 5s of active scrolling/typing with 5s of static reading (0.4 Mbps).
+        // Static clean seconds must pause/preserve healthyMs instead of resetting it to 0.
+        repeat(15) {
+            repeat(5) {
+                if (recovered == 0) {
+                    activeSeconds++
+                    recovered = tick()
+                }
+            }
+            repeat(5) {
+                if (recovered == 0) {
+                    assertEquals(0, tick(bytes = 50_000))
+                }
+            }
         }
+        assertEquals(16_500, recovered)
+        // Warmup is 10s (first 5s active + 5s static), followed by 25s active healthy intervals.
+        assertTrue("Expected recovery within ~30s of active time, took $activeSeconds s", activeSeconds <= 35)
+    }
+
+    @Test fun genuineLossOrRttSpikeResetsAccumulatedHealthyRecoveryProgress() {
+        policy = AdaptiveBitrateController(20_000, 20_000, 1080).also { it.onConnected(now) }
+        assertEquals(15_000, lower())
+        policy.onConnected(now)
+        warmup()
+        // Accumulate 20s of active healthy time (below 25s threshold).
+        repeat(20) { assertEquals(0, tick()) }
+        // A genuine loss spike resets healthyMs back to 0.
+        assertEquals(0, tick(loss = 5))
+        // Next 20s active is still below 25s because healthyMs was reset.
+        repeat(20) { assertEquals(0, tick()) }
+        assertEquals(15_000, policy.bitrateKbps)
+        // Remaining 5s active completes the fresh 25s window and recovers.
+        var recovered = 0
+        repeat(5) { recovered = tick().takeIf { it != 0 } ?: recovered }
+        assertEquals(16_500, recovered)
+    }
+
+    @Test fun desktop1080pFloorIs3000KbpsAndLowerResolutionsScaleSensibly() {
+        val desktop1080 = AdaptiveBitrateController(12_000, 20_000, 1080)
+        assertEquals(3_000, desktop1080.floorKbps)
+        val hd720 = AdaptiveBitrateController(6_000, 12_000, 720)
+        assertEquals(1_500, hd720.floorKbps)
+        val sd480 = AdaptiveBitrateController(3_000, 6_000, 480)
+        assertEquals(1_000, sd480.floorKbps)
     }
 
     @Test fun congestionStillLowersBudgetDuringAStaticScene() {
@@ -94,9 +139,9 @@ class AdaptiveBitrateControllerTest {
         repeat(120) { assertEquals(0, tick(bytes = 50_000)) }
         assertEquals(0, tick(loss = 10))
         assertEquals(0, tick(loss = 10))
-        assertTrue(tick(loss = 10) in 1_000..20_000)
+        assertTrue(tick(loss = 10) in 3_000..20_000)
         policy.onConnected(now)
-        repeat(599) { assertEquals(0, tick()) }
+        repeat(59) { assertEquals(0, tick()) }
     }
 
     @Test fun transientAndIntermittentLossDoesNotReconnect() {
@@ -140,9 +185,9 @@ class AdaptiveBitrateControllerTest {
                 policy.onConnected(now)
             }
         }
-        assertEquals(1_000, policy.bitrateKbps)
+        assertEquals(3_000, policy.bitrateKbps)
         assertTrue(changes.zipWithNext().all { (a, b) -> b.first - a.first >= 30_000 })
-        assertTrue(changes.all { it.second >= 1_000 })
+        assertTrue(changes.all { it.second >= 3_000 })
     }
 
     @Test fun lowSystemCeilingIsNeverRaisedToDefaultFloor() {
@@ -157,11 +202,12 @@ class AdaptiveBitrateControllerTest {
         repeat(600) { assertEquals(0, tick(bytes = 10_000)) }
     }
 
-    @Test fun recoveryIsSlowAndSmall() {
+    @Test fun recoveryRequires25sHealthyWindowAndSmallStep() {
         lower()
         policy.onConnected(now)
-        repeat(179) { assertEquals(0, tick()) }
-        assertEquals(16_500, recover())
+        warmup() // 10th warmup tick is at +10s and records the 1st active healthy second
+        repeat(23) { assertEquals(0, tick()) }
+        assertEquals(16_500, tick())
         assertEquals(20_000, policy.ceilingKbps)
     }
 
@@ -177,7 +223,7 @@ class AdaptiveBitrateControllerTest {
         repeat(300) { assertEquals(0, tick()) }
     }
 
-    @Test fun failedRecoveryProbeBacksOffForTenMinutes() {
+    @Test fun failedRecoveryProbeBacksOffAndCapsAt120Seconds() {
         lower()
         policy.onConnected(now)
         val rate = recover()
@@ -185,10 +231,19 @@ class AdaptiveBitrateControllerTest {
         policy.onConnected(now)
         var fallback = 0
         repeat(30) { fallback = tick(10).takeIf { it != 0 } ?: fallback }
-        assertTrue(fallback in 4_000..15_000)
+        assertTrue(fallback in 3_000..15_000)
         policy.onConnected(now)
-        repeat(599) { assertEquals(0, tick()) }
-        assertTrue(recover() > fallback)
+        // First failed probe backoff is 60s; cannot recover before 60s.
+        repeat(59) { assertEquals(0, tick()) }
+        val secondProbe = recover()
+        assertTrue(secondProbe > fallback)
+        // Fail the second probe; backoff doubles to 120s (cap) and never exceeds 120s.
+        policy.onConnected(now)
+        var secondFallback = 0
+        repeat(30) { secondFallback = tick(10).takeIf { it != 0 } ?: secondFallback }
+        policy.onConnected(now)
+        repeat(119) { assertEquals(0, tick()) }
+        assertTrue(tick() > secondFallback)
     }
 
     @Test fun duplicateAndStaleSamplesCannotAccumulateEvidence() {

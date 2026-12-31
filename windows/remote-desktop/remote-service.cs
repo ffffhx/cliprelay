@@ -102,6 +102,64 @@ namespace ClipRelay.Remote {
             catch { settings["deviceCode"] = existing; settings["deviceCodeUpdating"] = updating; throw; }
             return new { value = value };
         }
+        static readonly string[][] DesktopEncoderDefaults = new[] {
+            new[] { "nvenc_preset", "4" },
+            new[] { "nvenc_twopass", "quarter_res" },
+            new[] { "nvenc_spatial_aq", "enabled" },
+            new[] { "qsv_preset", "medium" },
+            new[] { "qp", "20" },
+            new[] { "hevc_mode", "0" },
+            new[] { "av1_mode", "0" },
+            new[] { "fec_percentage", "10" }
+        };
+        static bool ValidEncoderOption(string key, string value) {
+            if (string.IsNullOrEmpty(value)) return false;
+            int num;
+            switch (key) {
+                case "nvenc_preset": return int.TryParse(value, out num) && num >= 1 && num <= 7;
+                case "nvenc_twopass": return value == "disabled" || value == "quarter_res" || value == "full_res";
+                case "nvenc_spatial_aq": return value == "enabled" || value == "disabled";
+                case "qsv_preset": return value == "veryfast" || value == "faster" || value == "fast" || value == "medium" || value == "slow" || value == "slower" || value == "veryslow";
+                case "qp": return int.TryParse(value, out num) && num >= 0 && num <= 51;
+                case "hevc_mode":
+                case "av1_mode": return int.TryParse(value, out num) && num >= 0 && num <= 3;
+                case "fec_percentage": return int.TryParse(value, out num) && num >= 0 && num <= 255;
+                default: return false;
+            }
+        }
+        public static string BuildEngineConfiguration(string machineName, int processId, string slashState, string existingConfig = "") {
+            var overrides = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(existingConfig)) {
+                foreach (string rawLine in existingConfig.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)) {
+                    int hash = rawLine.IndexOf('#');
+                    string line = (hash >= 0 ? rawLine.Substring(0, hash) : rawLine).Trim();
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = line.Substring(0, eq).Trim();
+                    string val = line.Substring(eq + 1).Trim();
+                    if (ValidEncoderOption(key, val)) overrides[key] = val;
+                }
+            }
+            var sb = new StringBuilder();
+            sb.Append("sunshine_name = ClipRelay - ").Append(machineName).Append('\n')
+              .Append("port = 48789\norigin_web_ui_allowed = pc\nsystem_tray = disabled\n")
+              .Append("upnp = disabled\ncontroller = disabled\ngamepad_driver = vigembus\n")
+              .Append("min_log_level = 2\nlan_encryption_mode = 0\nwan_encryption_mode = 0\n");
+            foreach (var entry in DesktopEncoderDefaults) {
+                string val;
+                if (!overrides.TryGetValue(entry[0], out val)) val = entry[1];
+                sb.Append(entry[0]).Append(" = ").Append(val).Append('\n');
+            }
+            // Trusted service PID covers both the engine and voice workers.
+            // The engine verifies ancestry and liveness before accepting it.
+            sb.Append("cliprelay_audio_exclude_pid = ").Append(processId).Append('\n')
+              .Append("file_apps = ").Append(slashState).Append("/apps.json\n")
+              .Append("file_state = ").Append(slashState).Append("/clients.json\n")
+              .Append("credentials_file = ").Append(slashState).Append("/credentials.json\n")
+              .Append("pkey = ").Append(slashState).Append("/cakey.pem\ncert = ").Append(slashState).Append("/cacert.pem\n")
+              .Append("log_path = ").Append(slashState).Append("/engine.log\n");
+            return sb.ToString();
+        }
         void EnsureEngineConfiguration() {
             if (Text(settings, "connectionDefaultsVersion") != "1") {
                 settings["enabled"] = true;
@@ -118,19 +176,11 @@ namespace ClipRelay.Remote {
             }
             string engineRoot = Path.Combine(Root, "engine");
             string slashState = StateRoot.Replace('\\', '/');
-            string cfg = "sunshine_name = ClipRelay - " + Environment.MachineName + "\n" +
-                "port = 48789\norigin_web_ui_allowed = pc\nsystem_tray = disabled\n" +
-                "upnp = disabled\ncontroller = disabled\ngamepad_driver = vigembus\n" +
-                "min_log_level = 2\nlan_encryption_mode = 0\nwan_encryption_mode = 0\n" +
-                // Trusted service PID covers both the engine and voice workers.
-                // The engine verifies ancestry and liveness before accepting it.
-                "cliprelay_audio_exclude_pid = " + Process.GetCurrentProcess().Id + "\n" +
-                "file_apps = " + slashState + "/apps.json\n" +
-                "file_state = " + slashState + "/clients.json\n" +
-                "credentials_file = " + slashState + "/credentials.json\n" +
-                "pkey = " + slashState + "/cakey.pem\ncert = " + slashState + "/cacert.pem\n" +
-                "log_path = " + slashState + "/engine.log\n";
-            File.WriteAllText(Path.Combine(StateRoot, "sunshine.conf"), cfg, new UTF8Encoding(false));
+            string confPath = Path.Combine(StateRoot, "sunshine.conf");
+            string existingConfig = "";
+            try { if (File.Exists(confPath)) existingConfig = File.ReadAllText(confPath, Encoding.UTF8); } catch { }
+            string cfg = BuildEngineConfiguration(Environment.MachineName, Process.GetCurrentProcess().Id, slashState, existingConfig);
+            File.WriteAllText(confPath, cfg, new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(StateRoot, "apps.json"), Json().Serialize(new {
                 env = new Dictionary<string, string>(),
                 apps = new[] { new Dictionary<string, object> { { "name", "Desktop" }, { "image-path", Path.Combine(engineRoot, "assets", "desktop.png").Replace('\\', '/') } } }
