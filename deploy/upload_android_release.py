@@ -2,10 +2,12 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -13,6 +15,7 @@ import urllib.error
 import urllib.request
 
 BASE_URL = "https://124-221-36-36.anyip.dev:8443/cliprelay"
+RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
 
 def read_manifest(directory):
@@ -35,18 +38,43 @@ def publication_needed(info, current):
     return False
 
 
-def fetch_manifest(manifest_url=BASE_URL + "/update.json"):
+def fetch_manifest(manifest_url=BASE_URL + "/update.json", attempts=4, timeout=30, retry_delay=5):
+    if attempts < 1:
+        raise ValueError("attempts must be at least 1")
     request = urllib.request.Request(manifest_url, headers={"Cache-Control": "no-cache"})
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            body = response.read(128 * 1024 + 1)
-            if len(body) > 128 * 1024:
-                raise ValueError("Cloud manifest is too large")
-            return json.loads(body)
-    except urllib.error.HTTPError as error:
-        if error.code == 404:
-            return None
-        raise
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = response.read(128 * 1024 + 1)
+                if len(body) > 128 * 1024:
+                    raise ValueError("Cloud manifest is too large")
+                return json.loads(body)
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                error.close()
+                return None
+            if error.code not in RETRYABLE_HTTP_STATUSES or attempt == attempts:
+                raise
+            error.close()
+            delay = retry_delay * (2 ** (attempt - 1))
+            print(
+                f"Manifest fetch attempt {attempt}/{attempts} failed with HTTP {error.code}; "
+                f"retrying in {delay}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as error:
+            if attempt == attempts:
+                raise
+            delay = retry_delay * (2 ** (attempt - 1))
+            print(
+                f"Manifest fetch attempt {attempt}/{attempts} failed ({error}); "
+                f"retrying in {delay}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
 
 
 def verify_package(path, info):
@@ -104,7 +132,9 @@ def upload(archive, key, known_hosts, attempts=2, timeout=4 * 60 * 60, idle_time
     raise RuntimeError("Cloud upload failed after bounded retries")
 
 
-def verify_cloud(info):
+def verify_cloud(info, attempts=3, timeout=30, retry_delay=5, deadline_seconds=300):
+    if attempts < 1:
+        raise ValueError("attempts must be at least 1")
     current = fetch_manifest()
     if current is not None and current["versionCode"] > info["versionCode"]:
         print("A newer cloud release is already published; preserved it", flush=True)
@@ -114,13 +144,47 @@ def verify_cloud(info):
     expected_url = f"{BASE_URL}/ClipRelay-{info['versionName']}.apk"
     if current["apkUrl"] != expected_url:
         raise ValueError("Unexpected cloud APK URL")
-    digest = hashlib.sha256()
-    deadline = time.monotonic() + 300
-    with urllib.request.urlopen(expected_url, timeout=30) as response:
-        while chunk := response.read(1024 * 1024):
-            digest.update(chunk)
-            if time.monotonic() > deadline:
-                raise TimeoutError("Cloud APK verification timed out")
+    deadline = time.monotonic() + deadline_seconds
+    for attempt in range(1, attempts + 1):
+        digest = hashlib.sha256()
+        deadline_exceeded = False
+        try:
+            with urllib.request.urlopen(expected_url, timeout=timeout) as response:
+                while chunk := response.read(1024 * 1024):
+                    digest.update(chunk)
+                    if time.monotonic() > deadline:
+                        deadline_exceeded = True
+                        raise TimeoutError("Cloud APK verification timed out")
+            break
+        except urllib.error.HTTPError as error:
+            if error.code not in RETRYABLE_HTTP_STATUSES or attempt == attempts:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            error.close()
+            delay = min(retry_delay * (2 ** (attempt - 1)), remaining)
+            print(
+                f"Cloud APK download attempt {attempt}/{attempts} failed with HTTP {error.code}; "
+                f"retrying in {delay:.0f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as error:
+            if deadline_exceeded or attempt == attempts:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            delay = min(retry_delay * (2 ** (attempt - 1)), remaining)
+            print(
+                f"Cloud APK download attempt {attempt}/{attempts} failed ({error}); "
+                f"retrying in {delay:.0f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
     if digest.hexdigest() != info["sha256"]:
         raise ValueError("Downloaded cloud APK SHA-256 does not match the release")
     print(f"Verified cloud manifest and APK: v{info['versionName']} ({info['versionCode']})", flush=True)

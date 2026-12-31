@@ -1,11 +1,36 @@
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 
-from upload_android_release import publication_needed, read_manifest, upload, verify_package
+from upload_android_release import (
+    BASE_URL,
+    fetch_manifest,
+    publication_needed,
+    read_manifest,
+    upload,
+    verify_cloud,
+    verify_package,
+)
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._stream = io.BytesIO(payload)
+
+    def read(self, size=-1):
+        return self._stream.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
 
 
 class AndroidUploadTests(unittest.TestCase):
@@ -123,6 +148,110 @@ class AndroidUploadTests(unittest.TestCase):
         command = popen.call_args[0][0]
         self.assertIn("Compression=no", command)
         self.assertIn("IPQoS=none", command)
+
+    @patch("upload_android_release.time.sleep")
+    @patch("upload_android_release.urllib.request.urlopen")
+    def test_fetch_manifest_retries_transient_errors_and_keeps_stdout_clean(self, urlopen, sleep):
+        payload = json.dumps(self.info).encode("utf-8")
+        urlopen.side_effect = [
+            urllib.error.URLError(TimeoutError("_ssl.c:1063: The handshake operation timed out")),
+            TimeoutError("read timed out"),
+            _FakeResponse(payload),
+        ]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = fetch_manifest()
+        self.assertEqual(self.info, result)
+        self.assertEqual(3, urlopen.call_count)
+        self.assertEqual([5, 10], [call.args[0] for call in sleep.call_args_list])
+        self.assertEqual("", stdout.getvalue())
+        self.assertIn("Manifest fetch attempt 1/4 failed", stderr.getvalue())
+        self.assertIn("Manifest fetch attempt 2/4 failed", stderr.getvalue())
+
+    @patch("upload_android_release.time.sleep")
+    @patch("upload_android_release.urllib.request.urlopen")
+    def test_fetch_manifest_returns_none_on_404_without_retry(self, urlopen, sleep):
+        urlopen.side_effect = urllib.error.HTTPError(
+            BASE_URL + "/update.json", 404, "Not Found", hdrs=None, fp=io.BytesIO()
+        )
+        self.assertIsNone(fetch_manifest())
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch("upload_android_release.time.sleep")
+    @patch("upload_android_release.urllib.request.urlopen")
+    def test_fetch_manifest_retries_5xx_and_fails_fast_on_non_retryable_4xx(self, urlopen, sleep):
+        payload = json.dumps(self.info).encode("utf-8")
+        urlopen.side_effect = [
+            urllib.error.HTTPError(
+                BASE_URL + "/update.json", 503, "Service Unavailable", hdrs=None, fp=io.BytesIO()
+            ),
+            _FakeResponse(payload),
+        ]
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.info, fetch_manifest())
+        self.assertEqual(2, urlopen.call_count)
+        sleep.assert_called_once_with(5)
+
+        urlopen.reset_mock()
+        sleep.reset_mock()
+        urlopen.side_effect = urllib.error.HTTPError(
+            BASE_URL + "/update.json", 403, "Forbidden", hdrs=None, fp=io.BytesIO()
+        )
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            fetch_manifest()
+        raised.exception.close()
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch("upload_android_release.time.sleep")
+    @patch("upload_android_release.urllib.request.urlopen")
+    def test_fetch_manifest_raises_after_exhausting_retries(self, urlopen, sleep):
+        urlopen.side_effect = urllib.error.URLError(
+            TimeoutError("_ssl.c:1063: The handshake operation timed out")
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(urllib.error.URLError):
+                fetch_manifest(attempts=3, retry_delay=2)
+        self.assertEqual(3, urlopen.call_count)
+        self.assertEqual([2, 4], [call.args[0] for call in sleep.call_args_list])
+
+    @patch("upload_android_release.time.sleep")
+    @patch("upload_android_release.urllib.request.urlopen")
+    @patch("upload_android_release.fetch_manifest")
+    def test_verify_cloud_retries_transient_apk_download_errors(self, mock_fetch, urlopen, sleep):
+        apk_bytes = b"signed apk payload"
+        info = dict(self.info, sha256=hashlib.sha256(apk_bytes).hexdigest())
+        mock_fetch.return_value = dict(
+            info, apkUrl=f"{BASE_URL}/ClipRelay-{info['versionName']}.apk"
+        )
+        urlopen.side_effect = [
+            urllib.error.URLError(TimeoutError("_ssl.c:1063: The handshake operation timed out")),
+            _FakeResponse(apk_bytes),
+        ]
+        with contextlib.redirect_stderr(io.StringIO()):
+            verify_cloud(info)
+        self.assertEqual(2, urlopen.call_count)
+        sleep.assert_called_once_with(5)
+
+    @patch("upload_android_release.time.sleep")
+    @patch("upload_android_release.time.monotonic")
+    @patch("upload_android_release.urllib.request.urlopen")
+    @patch("upload_android_release.fetch_manifest")
+    def test_verify_cloud_does_not_retry_past_overall_deadline(
+        self, mock_fetch, urlopen, monotonic, sleep
+    ):
+        apk_bytes = b"signed apk payload"
+        info = dict(self.info, sha256=hashlib.sha256(apk_bytes).hexdigest())
+        mock_fetch.return_value = dict(
+            info, apkUrl=f"{BASE_URL}/ClipRelay-{info['versionName']}.apk"
+        )
+        monotonic.side_effect = [0, 301]
+        urlopen.return_value = _FakeResponse(apk_bytes)
+        with self.assertRaises(TimeoutError):
+            verify_cloud(info, deadline_seconds=300)
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":
