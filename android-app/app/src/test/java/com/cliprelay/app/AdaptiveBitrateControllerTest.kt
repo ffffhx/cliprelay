@@ -19,9 +19,9 @@ class AdaptiveBitrateControllerTest {
         assertEquals(0, tick(10))
         return tick(10)
     }
-    private fun recover(): Int {
+    private fun recover(rtt: Int = 20): Int {
         repeat(220) {
-            val result = tick()
+            val result = tick(rtt = rtt)
             if (result != 0) return result
         }
         fail("No recovery after sustained fresh, healthy samples")
@@ -276,9 +276,7 @@ class AdaptiveBitrateControllerTest {
     @Test fun subMillisecondLanRttAllowsRecovery() {
         lower()
         policy.onConnected(now)
-        var recovered = 0
-        repeat(220) { recovered = tick(rtt = 0).takeIf { it > 0 } ?: recovered }
-        assertEquals(16_500, recovered)
+        assertEquals(16_500, recover(rtt = 0))
     }
 
     @Test fun pauseBreaksConsecutiveLossEvidence() {

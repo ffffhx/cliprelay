@@ -106,6 +106,7 @@ func NewWithPort(dataDir, hostname, controlURL, authKey string, port int) (*Node
 		}
 	}
 	bypassSystemProxy(u.Hostname())
+	installFakeIPSafeDNS()
 	envknob.SetNoLogsNoSupport()
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
